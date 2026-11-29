@@ -1,3 +1,5 @@
+https://discord.gg/FWJcjj6DQK  -join for help and in-game codes
+
 # Cardputer Civ — simulation core
 
 Headless, dependency-free C++17 core for an autonomous civilization game on the
