@@ -19,10 +19,10 @@
     ],
     "icon": "packaging/icon.png",
     "license": "MIT",
-    "source_repo": "TODO-your-repo-url",
+    "source_repo": "https://github.com/ChiefFowks/civ-zero",
     "author": {
-      "github": "TODO-your-github-name",
-      "display_name": "TODO-your-name"
+      "github": "ChiefFowks",
+      "display_name": "TheWebWard"
     },
     "permissions": {
       "camera": false,
