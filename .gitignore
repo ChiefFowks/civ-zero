@@ -1,0 +1,15 @@
+# build output
+build/
+*.o
+*.deb
+.pio/
+# NEVER commit secrets: signing keys, the private secrets folder, code lists
+czupdate.key
+*.key
+*.secret
+codes.txt
+singularity_content.txt
+czsecret.cpp
+private/
+PRIVATE*
+*.zip
