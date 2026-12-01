@@ -2,6 +2,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include "led.h"
 #include "gfx.h"
 #include "tones.h"
 #include "ui.h"
@@ -50,6 +51,42 @@ class Speaker {
   std::vector<std::string> devices_;
   size_t devIdx_ = 0;
   int pid_ = 0;
+};
+
+// Battery from the kernel's power-supply class (the CardputerZero has a BQ27220 fuel gauge). percent -1 = not reported.
+struct BatteryReading { int percent = -1; bool charging = false; };
+BatteryReading readBattery(const std::string& root = "/sys/class/power_supply");
+
+// An LED driven through /sys/class/leds for event blink patterns (see led.h). Detects a usable LED by itself: LEDs that
+// look like system indicators (charging, disk, CPU, network...) are skipped, and red/green/blue channels of an RGB LED
+// are used together. `nameOverride` (config key led_device) picks one entry explicitly; "off" disables it.
+// Best effort: if nothing can be written, available() is false and set() does nothing.
+class LedOut {
+ public:
+  explicit LedOut(const std::string& nameOverride = "", const std::string& root = "/sys/class/leds");
+  ~LedOut();
+  bool available() const { return !chan_.empty(); }
+  void set(const LedPlayer::State& s);
+  void off();
+ private:
+  struct Chan { std::string path, triggerPath, prevTrigger; long max = 1; int color = -1; long last = -1; };   // color: 0 red, 1 green, 2 blue, -1 any
+  std::vector<Chan> chan_;
+  void write(Chan& c, long v);
+};
+
+// Screen backlight through /sys/class/backlight, used only by Eco mode. Does nothing if there is no backlight
+// device or it cannot be written; restores the brightness it found when Eco ends or the app exits.
+class Backlight {
+ public:
+  explicit Backlight(std::string root = "/sys/class/backlight");
+  ~Backlight() { restore(); }
+  bool available() const { return !path_.empty(); }
+  void setEco(bool on);                         // dims to about a quarter (never fully off) / restores
+  void restore();
+ private:
+  std::string path_;                            // .../brightness
+  long orig_ = -1, max_ = 0;
+  bool dimmed_ = false;
 };
 
 uint32_t monotonicMs();

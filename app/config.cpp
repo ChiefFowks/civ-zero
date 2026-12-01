@@ -34,6 +34,8 @@ bool parseAppConfig(const std::string& text, AppConfig& c, std::string& err) {
     else if (k == "mirror_port") { if (n < 1024 || n > 65535) return bad("1024..65535"); c.mirrorPort = static_cast<int>(n); }
     else if (k == "audio_device") c.audioDevice = v;
     else if (k == "gps_device") c.gpsDevice = v;
+    else if (k == "led_device") c.ledDevice = v;
+    else if (k == "update_url") c.updateUrl = v;
     else if (k == "data_dir") c.dataDir = v;
   }
   return true;

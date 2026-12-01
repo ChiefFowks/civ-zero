@@ -35,7 +35,7 @@ static void imbalance(Engine& a, Engine& b) {  // A has food, wants wood; B the 
   b.civ.res[FOOD] = 10;  b.civ.res[WOOD] = 400; b.civ.res[STONE] = 40;
 }
 struct CountSink : IAlertSink {
-  int n = 0; int byKind[5] = {0};
+  int n = 0; int byKind[6] = {0};
   void notify(const Event& e) override { n++; byKind[static_cast<int>(e.kind)]++; }
 };
 
@@ -598,6 +598,96 @@ void test_updated_balance_changes_pacing() {
   CHECK(fast < base * 0.75);
 }
 
+// ---- chat and statistics
+static std::vector<uint8_t> chatFrame(uint32_t src, uint16_t id, const std::string& text, uint32_t dst = 0) {
+  ByteWriter w; w.u16(id); w.u8(static_cast<uint8_t>(text.size())); for (char ch : text) w.u8(static_cast<uint8_t>(ch));
+  return encodeFrame(PKT_CHAT, src, dst, w.buf);
+}
+
+void test_chat_clean_send_receive() {
+  CHECK(Chat::clean("  hi   there \x01\x7f\xc3\xa9 ") == "hi there");
+  CHECK(Chat::clean("").empty() && Chat::clean("   ").empty() && Chat::clean("\x01\x02").empty());
+  CHECK(Chat::clean(std::string(100, 'a')).size() == Chat::kMaxText);
+  Engine a(1), b(2);
+  CountSink sb; b.log.sink = &sb;
+  exchange(a, b, 1000);                                        // they meet, so names are known
+  CHECK(a.chat.post("  hello   world ", 1001));
+  CHECK(a.chat.msgs.size() == 1 && a.chat.msgs[0].text == "hello world" && a.chat.msgs[0].mine);
+  CHECK(!a.chat.post("again", 1002));                          // too fast
+  CHECK(!a.chat.post("   ", 2000));                            // nothing to say
+  deliver(a, b, 1001);
+  CHECK(b.chat.msgs.size() == 1 && b.chat.msgs[0].text == "hello world" && b.chat.msgs[0].name == a.civ.name && b.chat.unread == 1);
+  CHECK(sb.byKind[static_cast<int>(EventKind::Message)] == 1);
+  for (auto& ev : b.log.events) CHECK(ev.text.find("hello world") == std::string::npos);   // never stored in the event log
+  CHECK(a.stats.msgsSent == 1 && b.stats.msgsRecv == 1);
+  b.chat.markRead(); CHECK(b.chat.unread == 0);
+  CHECK(a.chat.post("later", 1010));                           // gap respected
+}
+
+void test_chat_defences() {
+  Engine b(2); CountSink sb; b.log.sink = &sb;
+  auto rx = [&](uint32_t src, uint16_t id, const std::string& t, uint32_t now) { auto f = chatFrame(src, id, t); b.onPacket(f.data(), f.size(), now); };
+  rx(77, 1, "hello", 100);
+  rx(77, 1, "hello", 100);                                     // same frame via the second radio
+  rx(77, 1, "hello", 101);
+  CHECK(b.chat.msgs.size() == 1);
+  CHECK(b.chat.msgs[0].name == "Unknown");                     // sender not a known peer yet
+  rx(77, 2, "too soon", 101);                                  // per-sender rate limit
+  CHECK(b.chat.msgs.size() == 1);
+  rx(77, 3, "ok now", 104);
+  CHECK(b.chat.msgs.size() == 2);
+  rx(78, 1, "\x01\x02", 110); rx(78, 2, "", 111);             // nothing printable / empty: ignored
+  CHECK(b.chat.msgs.size() == 2);
+  { ByteWriter w; w.u16(5); w.u8(200); w.u8('x'); auto f = encodeFrame(PKT_CHAT, 79, 0, w.buf); b.onPacket(f.data(), f.size(), 120); }   // length lies
+  { ByteWriter w; w.u16(6); w.u8(41); for (int i = 0; i < 41; i++) w.u8('y'); auto f = encodeFrame(PKT_CHAT, 79, 0, w.buf); b.onPacket(f.data(), f.size(), 121); }   // too long
+  CHECK(b.chat.msgs.size() == 2);
+  rx(b.civ.id, 9, "echo of myself", 130);                      // our own frame coming back
+  CHECK(b.chat.msgs.size() == 2);
+  { auto f = chatFrame(80, 1, "private", b.civ.id + 1); b.onPacket(f.data(), f.size(), 140); }   // addressed to someone else
+  CHECK(b.chat.msgs.size() == 2);
+  // blocking
+  CHECK(b.chat.block(77) && !b.chat.block(77) && b.chat.isBlocked(77));
+  int before = sb.n; rx(77, 10, "spam", 200); CHECK(b.chat.msgs.size() == 2 && sb.n == before);
+  b.chat.unblockAll(); rx(77, 11, "back", 300); CHECK(b.chat.msgs.size() == 3);
+  // a flood from many senders is capped per minute and the history is bounded
+  for (uint32_t i = 0; i < 100; i++) rx(1000 + i, 1, "flood", 400 + i / 10);
+  CHECK(b.chat.msgs.size() <= Chat::kKeep);
+  for (uint32_t i = 0; i < Chat::kMaxBlocked + 5; i++) b.chat.block(5000 + i);
+  CHECK(b.chat.blocked.size() <= Chat::kMaxBlocked);
+  // garbage chat frames are harmless
+  Rng r(5);
+  for (int i = 0; i < 5000; i++) {
+    std::vector<uint8_t> pl(r.irange(0, 50)); for (auto& x : pl) x = static_cast<uint8_t>(r.next());
+    auto f = encodeFrame(PKT_CHAT, r.next() | 1u, 0, pl); b.onPacket(f.data(), f.size(), 1000 + i);
+  }
+  CHECK(b.chat.msgs.size() <= Chat::kKeep);
+}
+
+void test_stats_count_and_save() {
+  Engine a(1), b(2); peaceful(a); peaceful(b);
+  imbalance(a, b);
+  for (uint32_t s = 0; s < 200; s += 2) exchange(a, b, 1000 + s);
+  CHECK(a.stats.civsMet == 1 && b.stats.civsMet == 1);
+  CHECK(a.stats.trades > 0 && a.stats.trades == b.stats.trades);
+  CHECK(a.stats.peakPop == 0);                                   // no tick yet
+  for (int i = 0; i < 20; i++) a.tick();
+  CHECK(a.stats.peakPop >= static_cast<uint32_t>(a.civ.pop()) && a.stats.peakPop > 0);
+  a.stats.raidsWon = 3; a.stats.lootTaken = 250; a.stats.msgsSent = 7;
+  a.chat.block(1234);
+  Engine c(9); CHECK(c.deserialize(a.serialize()));
+  CHECK(c.stats.trades == a.stats.trades && c.stats.raidsWon == 3 && c.stats.lootTaken == 250 && c.stats.msgsSent == 7 && c.stats.peakPop == a.stats.peakPop);
+  CHECK(c.chat.isBlocked(1234) && c.chat.msgs.empty());
+  c.resetCivilization("Fresh");
+  CHECK(c.stats.trades == 0 && c.stats.peakPop == 0 && c.stats.msgsSent == 0 && c.chat.isBlocked(1234));   // new numbers; block list stays
+  // an old save without the statistics block still loads (stats start at zero)
+  auto d = a.serialize();
+  size_t cut = d.size() - 4;                                     // strip crc, then strip the 'T' block
+  ByteWriter probe; a.stats.write(probe); ByteWriter cw; a.chat.write(cw);
+  std::vector<uint8_t> old(d.begin(), d.begin() + (cut - 1 - probe.buf.size() - cw.buf.size()));
+  uint32_t crc = crc32(old.data(), old.size()); for (int i = 0; i < 4; i++) old.push_back(static_cast<uint8_t>(crc >> (8 * i)));
+  Engine o(3); CHECK(o.deserialize(old) && o.stats.trades == 0 && o.civ.name == a.civ.name);
+}
+
 int main() {
   RUN(test_determinism);
   RUN(test_progression_and_sanity);
@@ -619,6 +709,9 @@ int main() {
   RUN(test_ally_who_raids_breaks_alliance);
   RUN(test_dark_rate_is_rare);
   RUN(test_catch_up_is_silent_but_logged);
+  RUN(test_chat_clean_send_receive);
+  RUN(test_chat_defences);
+  RUN(test_stats_count_and_save);
   RUN(test_famine_and_rebirth);
   RUN(test_endgame_tree);
   RUN(test_big_stats_survive_beacon);

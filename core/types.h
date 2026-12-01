@@ -36,7 +36,8 @@ enum class EventKind : uint8_t {
   Milestone,  // era / tech / population  -> alert
   Discovery,  // new civilization found   -> alert
   Alliance,   // alliance formed / ally help -> alert
-  Danger      // raid, famine, turn to conquest -> alert
+  Danger,     // raid, famine, turn to conquest -> alert
+  Message     // a chat message arrived -> soft alert (never stored in the event log)
 };
 inline bool eventAlerts(EventKind k) { return k != EventKind::Info; }
 
@@ -67,6 +68,10 @@ class EventLog {
     total++;
     if (events.size() > kMax) events.pop_front();
     if (sink && !muteAlerts && eventAlerts(k)) sink->notify(events.back());
+  }
+  // Alert without storing anything (chat messages: a flood of text must not push real events out of the log).
+  void notifyOnly(EventKind k, const std::string& text) {
+    if (sink && !muteAlerts && eventAlerts(k)) { Event e{k, tick, false, text}; sink->notify(e); }
   }
   void emitf(EventKind k, const char* fmt, ...) __attribute__((format(printf, 3, 4))) {
     char buf[160];

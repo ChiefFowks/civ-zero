@@ -20,11 +20,15 @@ Key Mirror::keyFromByte(uint8_t b) {
     case '2': return Key::N2;
     case '3': return Key::N3;
     case '4': return Key::N4;
+    case '5': return Key::N5;
+    case '6': return Key::N6;
+    case 'b': return Key::B;
     case 'm': return Key::M;
     case 'q': return Key::Q;
     case 'r': return Key::R;
     case 'n': return Key::N;
     case 'k': return Key::K;
+    case 'e': return Key::E;
     case 127: case 8: return Key::Backspace;
     case '\n': case '\r': return Key::Enter;
     case 27: return Key::Esc;

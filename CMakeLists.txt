@@ -4,7 +4,7 @@ project(cardputer_civ CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_library(cz_core STATIC core/civ.cpp core/diplomacy.cpp core/engine.cpp core/ed25519.cpp core/update.cpp core/codes.cpp core/seal.cpp core/attest.cpp)
+add_library(cz_core STATIC core/civ.cpp core/diplomacy.cpp core/engine.cpp core/ed25519.cpp core/update.cpp core/codes.cpp core/seal.cpp core/attest.cpp core/chat.cpp)
 target_include_directories(cz_core PUBLIC core)
 target_compile_options(cz_core PRIVATE -Wall -Wextra)
 
@@ -21,7 +21,7 @@ target_link_libraries(test_core cz_core)
 add_executable(sim_demo tools/sim_demo.cpp)
 target_link_libraries(sim_demo cz_core)
 
-add_library(cz_app STATIC app/ui.cpp app/scene.cpp app/tones.cpp app/config.cpp app/platform_linux.cpp app/mirror.cpp)
+add_library(cz_app STATIC app/ui.cpp app/ui_pages.cpp app/scene.cpp app/tones.cpp app/config.cpp app/updatecheck.cpp app/platform_linux.cpp app/mirror.cpp)
 target_link_libraries(cz_app PUBLIC cz_radio)
 target_compile_options(cz_app PRIVATE -Wall -Wextra)
 

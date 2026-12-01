@@ -3,12 +3,13 @@
 #pragma once
 #include <deque>
 #include <string>
+#include <vector>
 #include "../core/engine.h"
 #include "gfx.h"
 
 namespace cz {
 
-enum class Key : uint8_t { None, Left, Right, Up, Down, Enter, Esc, Tab, N1, N2, N3, N4, M, Q, Backspace, R, N, K };
+enum class Key : uint8_t { None, Left, Right, Up, Down, Enter, Esc, Tab, N1, N2, N3, N4, N5, N6, M, Q, Backspace, R, N, K, E, B };
 // One key press from any platform: `key` drives navigation, `ch` is the printable character typed (0 if none), used while naming.
 struct KeyEvent { Key key = Key::None; char ch = 0; };
 enum class UiAction : uint8_t { None, Quit };
@@ -22,24 +23,47 @@ struct RadioInfo {
   double lat = 0, lon = 0;
   int sats = 0;
   std::string note;                  // e.g. "LoRa: no unit detected"
+  int battery = -1;                  // percent 0..100, -1 = unknown (not shown)
+  bool charging = false;
+  bool ledFound = false;             // an LED the app can drive was found
 };
 
 struct UiSettings {
   bool sound = true;
   int volume = 2;                    // 0..3
+  bool eco = false;                  // Eco mode switched on by the player
+  bool led = true;                   // blink the LED for events
+  bool saveNotice = true;            // show "Game saved" after an automatic save
+  bool checkUpdates = true;          // look for a newer version in the store when the app starts
 };
+
+// Result of the store check, filled in by the platform (only on devices that can check).
+struct StoreUpdate {
+  enum State : uint8_t { Idle, Checking, UpToDate, Available, Failed };
+  State state = Idle;
+  std::string latest;                // newest version in the store (Available / UpToDate)
+  std::string error;                 // short reason (Failed)
+};
+// Settings are kept in a small text file (sound/volume/eco/led/savenotice/updatecheck, one key=value per line).
+std::string settingsToText(const UiSettings& s);
+void settingsFromText(const std::string& text, UiSettings& s);   // unknown / bad lines are ignored
+enum Page : int { PgCiv = 0, PgPeers, PgChat, PgLog, PgStats, PgSettings, kPageCount };
+constexpr int kEcoAutoBattery = 15;  // Eco turns itself on at or below this percent (unless charging)
 
 class Ui {
  public:
   explicit Ui(Engine& e) : e_(e) {}
   UiSettings settings;
-  int tab = 0;                       // 0 Civ, 1 Peers, 2 Log, 3 Radio
+  bool updatesSupported = false;     // the platform can check the store; shows the update rows in Settings
+  StoreUpdate update;
+  bool takeUpdateRequest() { bool r = updateReq_; updateReq_ = false; return r; }   // true once after "Check for updates" was chosen
+  int tab = 0;                       // a Page: Civ, Peers, Chat, Log, Stats, Settings
 
   UiAction handleKey(Key k);
   // Text entry (naming). While textMode() is true the platform should send typed characters through handleChar()
   // instead of mapping letters to navigation keys; Enter / Esc / Backspace / Tab still arrive through handleKey().
   void handleChar(char ch);
-  bool textMode() const { return mode_ == Mode::Name || mode_ == Mode::Code; }
+  bool textMode() const { return mode_ == Mode::Name || mode_ == Mode::Code || mode_ == Mode::Chat; }
   void promptName(bool newGame, bool mandatory = false);   // open the naming screen. newGame = start over with that name
   bool takeSaveRequest() { bool r = saveReq_; saveReq_ = false; return r; }   // true once after a rename/reset: save now
   const std::string& nameBuffer() const { return nameBuf_; }
@@ -48,8 +72,17 @@ class Ui {
   bool enteringCode() const { return mode_ == Mode::Code; }
   const std::string& codeBuffer() const { return codeBuf_; }
   const std::string& codeMessage() const { return codeMsg_; }
-  void toast(EventKind kind, const std::string& text, uint32_t nowMs);   // banner for an alert
+  void toast(EventKind kind, const std::string& text, uint32_t nowMs, uint32_t durationMs = 5000);   // banner for an alert
+  // Call after every automatic save. Shows "Game saved" (if the player wants it); a failed save is always shown.
+  void notifySaved(bool ok, uint32_t nowMs);
+  bool takeSettingsChanged() { bool r = settingsDirty_; settingsDirty_ = false; return r; }   // true once after a change: write the settings file
+  bool composingChat() const { return mode_ == Mode::Chat; }
+  const std::string& chatBuffer() const { return chatBuf_; }
+  int settingsSelection() const { return setSel_; }
   void render(Canvas& c, uint32_t nowMs, uint32_t nowS, const RadioInfo& radio);
+  // True while Eco mode is in effect (switched on, or battery low and not charging). Valid after render().
+  // Platforms use it to slow the frame rate and dim the backlight.
+  bool ecoActive() const { return ecoOn_; }
   bool confirmingQuit() const { return confirmQuit_; }
   int selectedPeer() const { return peerSel_; }
   int logScroll() const { return logScroll_; }
@@ -65,7 +98,14 @@ class Ui {
   void drawCiv(Canvas& c, uint32_t nowMs);
   void drawPeers(Canvas& c, uint32_t nowS);
   void drawLog(Canvas& c);
-  void drawRadio(Canvas& c, const RadioInfo& r);
+  void drawChat(Canvas& c);
+  void drawStats(Canvas& c);
+  void drawSettings(Canvas& c);
+  void drawChatBox(Canvas& c, uint32_t nowMs);
+  struct SettingRow { std::string label, value; uint16_t vcol; int action; };
+  std::vector<SettingRow> settingsRows() const;
+  void activateSetting(int action);
+  UiAction handleChatKey(Key k);
   void drawToast(Canvas& c, uint32_t nowMs);
   void drawQuit(Canvas& c);
   void drawReset(Canvas& c);
@@ -78,7 +118,7 @@ class Ui {
 
   Engine& e_;
   std::deque<Toast> toasts_;
-  enum class Mode : uint8_t { Normal, ConfirmReset, Name, Code };
+  enum class Mode : uint8_t { Normal, ConfirmReset, Name, Code, Chat };
   Mode mode_ = Mode::Normal;
   std::string nameBuf_, suggestion_, codeBuf_, codeMsg_;
   bool codeOk_ = false;
@@ -87,6 +127,13 @@ class Ui {
   uint32_t suggestN_ = 0;
   bool confirmQuit_ = false;
   int peerSel_ = 0, logScroll_ = 0;
+  bool ecoOn_ = false, updateReq_ = false;
+  std::string chatBuf_, chatMsg_;
+  int chatSel_ = 0, chatTop_ = 0;          // selected message counted from the newest; first visible one
+  int setSel_ = 0, setTop_ = 0;
+  bool settingsDirty_ = false;
+  uint32_t nowMs_ = 0;
+  RadioInfo radio_;                        // last radio info passed to render()
 };
 
 }  // namespace cz

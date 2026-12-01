@@ -11,9 +11,11 @@
 #include <vector>
 #include "civ.h"
 #include "attest.h"
+#include "chat.h"
 #include "codes.h"
 #include "diplomacy.h"
 #include "seal.h"
+#include "stats.h"
 #include "update.h"
 
 namespace cz {
@@ -32,6 +34,8 @@ class Engine {
   UpdateManager upd;       // owner-signed balance packs (see update.h)
   UpdateInfo lastUpdate;   // details of the most recently installed pack
   Attestation attest;      // developer attestation (see attest.h)
+  Stats stats;             // lifetime counters for this civilization (saved)
+  Chat chat;               // public chat messages + block list (see chat.h)
   SealedEra sealedEra;     // empty unless a matching secret has been supplied
 
   // Codes typed on the Radio screen. Returns true if accepted; msg is what to show the player. Wrong guesses are rate-limited.

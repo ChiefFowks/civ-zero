@@ -7,6 +7,7 @@
 #include <M5Cardputer.h>
 #include <time.h>
 #include <memory>
+#include "../../app/led.h"
 #include "../../app/tones.h"
 #include "../../app/ui.h"
 #include "../../radio/gps.h"
@@ -23,6 +24,8 @@ constexpr uint32_t kSecondsPerTick = 60;                 // same game speed as t
 constexpr const char* kSavePath = "/littlefs/save.bin";
 constexpr const char* kClockPath = "/littlefs/lastrun";
 constexpr const char* kUpdatePath = "/littlefs/update.czpack";
+constexpr const char* kSettingsPath = "/littlefs/settings.cfg";
+constexpr int kLedPin = 21;                              // the Cardputer's RGB LED (WS2812 on G21); if nothing lights, check M5Stack's pin list
 constexpr int kGpsRx = 15, kGpsTx = 13;                  // Cap LoRa-1262 GPS UART (M5Stack's page lists G15/G13; if no data, swap these two)
 
 struct AlertQueue : IAlertSink {
@@ -77,11 +80,15 @@ void collectKeys(std::vector<KeyEvent>& out, bool typing) {
       case '2': keys.push_back(Key::N2); break;
       case '3': keys.push_back(Key::N3); break;
       case '4': keys.push_back(Key::N4); break;
+      case '5': keys.push_back(Key::N5); break;
+      case '6': keys.push_back(Key::N6); break;
+      case 'b': case 'B': keys.push_back(Key::B); break;
       case 'm': case 'M': keys.push_back(Key::M); break;
       case 'q': case 'Q': keys.push_back(Key::Q); break;
       case 'r': case 'R': keys.push_back(Key::R); break;
       case 'n': case 'N': keys.push_back(Key::N); break;
       case 'k': case 'K': keys.push_back(Key::K); break;
+      case 'e': case 'E': keys.push_back(Key::E); break;
       default: break;
     }
   }
@@ -129,6 +136,12 @@ static uint32_t g_gpsLastByte = 0;
 static uint32_t g_tickAcc = 0, g_lastMs = 0, g_lastPoll = 0, g_lastDraw = 0, g_lastSave = 0;
 static bool g_fsOk = false;
 static std::string g_note;
+static int g_battery = -1; static bool g_charging = false;
+static uint32_t g_lastBattery = 0;
+static bool g_ecoPrev = false;
+static LedPlayer g_led;
+static LedPlayer::State g_ledShown;
+static uint8_t g_origBrightness = 0;
 
 void setup() {
   auto cfg = M5.config();
@@ -167,7 +180,12 @@ void setup() {
   g_ui.reset(new Ui(*g_eng));
   g_ui->settings.sound = true;
   g_ui->settings.volume = 2;
+  if (g_fsOk) {                                            // saved settings (sound, volume, eco, led, save notice)
+    FILE* sf = fopen(kSettingsPath, "r");
+    if (sf) { std::string txt; char buf[128]; size_t n; while ((n = fread(buf, 1, sizeof buf, sf)) > 0 && txt.size() < 1024) txt.append(buf, n); fclose(sf); settingsFromText(txt, g_ui->settings); }
+  }
   if (!loaded) g_ui->promptName(true, true);              // new game: choose a name (Esc / Enter on empty = generated)
+  g_origBrightness = M5Cardputer.Display.getBrightness();
   g_lastMs = g_lastSave = millis();
 }
 
@@ -194,6 +212,7 @@ void loop() {
   for (const Event& e : g_alerts.q) {
     g_ui->toast(e.kind, e.text, now);
     if (g_ui->settings.sound) playAlert(e.kind, g_ui->settings.volume);
+    if (g_ui->settings.led) g_led.trigger(e.kind, now);
   }
   g_alerts.q.clear();
 
@@ -204,7 +223,16 @@ void loop() {
     if (g_ui->textMode() && ev.ch) g_ui->handleChar(ev.ch);
     else if (g_ui->handleKey(ev.key) == UiAction::Quit) quit = true;
   }
-  if (g_ui->takeSaveRequest() && g_fsOk) { g_eng->saveFile(kSavePath); writeU32(kClockPath, wallSeconds()); g_alerts.q.clear(); }
+  if (g_ui->takeSaveRequest() && g_fsOk) { bool ok = g_eng->saveFile(kSavePath); writeU32(kClockPath, wallSeconds()); g_alerts.q.clear(); if (!ok) g_ui->notifySaved(false, now); }
+  if (g_ui->takeSettingsChanged() && g_fsOk) { FILE* sf = fopen(kSettingsPath, "w"); if (sf) { std::string t = settingsToText(g_ui->settings); fwrite(t.data(), 1, t.size(), sf); fclose(sf); } }
+  {                                                        // LED (kept dim: the pixel is very bright at full power)
+    if (!g_ui->settings.led) g_led.stop();
+    LedPlayer::State st = g_led.update(now);
+    if (st.on != g_ledShown.on || st.color.r != g_ledShown.color.r || st.color.g != g_ledShown.color.g || st.color.b != g_ledShown.color.b) {
+      neopixelWrite(kLedPin, st.on ? st.color.r / 4 : 0, st.on ? st.color.g / 4 : 0, st.on ? st.color.b / 4 : 0);
+      g_ledShown = st;
+    }
+  }
   if (quit) {                                              // there is no "exit" on a microcontroller: save, blank, and sleep until a key
     if (g_fsOk) { g_eng->saveFile(kSavePath); writeU32(kClockPath, wallSeconds()); }
     M5Cardputer.Display.fillScreen(0);
@@ -213,11 +241,25 @@ void loop() {
     g_lastHash = 0;
   }
 
-  if (now - g_lastDraw >= 100) {
+  // Battery (percent; unreliable readings of 0 or below are treated as unknown) and Eco mode.
+  if (g_lastBattery == 0 || now - g_lastBattery >= 15000) {
+    g_lastBattery = now ? now : 1;
+    int lvl = M5Cardputer.Power.getBatteryLevel();
+    g_battery = (lvl > 0 && lvl <= 100) ? lvl : -1;
+    g_charging = M5Cardputer.Power.isCharging() == M5Cardputer.Power.is_charging;
+  }
+  const bool eco = g_ui->ecoActive();                      // Eco: ~1 screen update a second, longer naps, dimmer screen
+  if (eco != g_ecoPrev) {
+    g_ecoPrev = eco;
+    M5Cardputer.Display.setBrightness(eco ? static_cast<uint8_t>(g_origBrightness / 4 > 8 ? g_origBrightness / 4 : 8) : g_origBrightness);
+    g_lastDraw = 0;
+  }
+  if (!keys.empty() || now - g_lastDraw >= (eco ? 1000u : 100u)) {
     g_lastDraw = now;
     RadioInfo ri;
     ri.status = g_mgr->status(); ri.lora = g_mgr->active(RadioKind::Lora); ri.ble = g_mgr->active(RadioKind::Ble);
     ri.droppedFrames = g_mgr->dropped();
+    ri.battery = g_battery; ri.charging = g_charging; ri.ledFound = true;
     ri.gpsAlive = now - g_gpsLastByte < 5000 && g_gpsLastByte != 0;
     ri.gpsFix = ri.gpsAlive && g_gps.fix().valid; ri.lat = g_gps.fix().lat; ri.lon = g_gps.fix().lon; ri.sats = g_gps.fix().sats;
     if (!ri.ble && !g_ble->lastError().empty()) ri.note = "Bluetooth: " + g_ble->lastError();
@@ -227,6 +269,6 @@ void loop() {
     present(*g_canvas);
   }
 
-  if (now - g_lastSave >= 60000 && g_fsOk) { g_eng->saveFile(kSavePath); writeU32(kClockPath, wall); g_lastSave = now; }
-  delay(10);
+  if (now - g_lastSave >= 60000 && g_fsOk) { bool ok = g_eng->saveFile(kSavePath); writeU32(kClockPath, wall); g_lastSave = now; g_ui->notifySaved(ok, now); g_lastDraw = 0; }
+  delay(g_ecoPrev ? 80 : 10);
 }

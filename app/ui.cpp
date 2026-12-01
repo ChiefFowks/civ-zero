@@ -5,7 +5,7 @@
 
 namespace cz {
 
-static const uint16_t kKindCol[] = {col::dim, col::gold, col::accent, col::good, col::bad};
+static const uint16_t kKindCol[] = {col::dim, col::gold, col::accent, col::good, col::bad, col::accent};
 static uint16_t kindColor(EventKind k) { return kKindCol[static_cast<int>(k)]; }
 
 std::string Ui::fmtNum(double v) {
@@ -60,13 +60,17 @@ void Ui::commitName() {
   std::string n = cleanName(nameBuf_);
   if (n.empty()) n = suggestion_;
   if (nameNewGame_) e_.resetCivilization(n); else e_.rename(n);
-  mode_ = Mode::Normal; nameBuf_.clear(); saveReq_ = true; tab = 0; peerSel_ = 0; logScroll_ = 0;
+  mode_ = Mode::Normal; nameBuf_.clear(); saveReq_ = true; tab = 0; peerSel_ = 0; logScroll_ = 0; chatSel_ = chatTop_ = 0;
 }
 
 void Ui::handleChar(char ch) {
   if (mode_ == Mode::Code) {
     bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-';
     if (ok && codeBuf_.size() < 64) { codeBuf_ += static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 32 : ch); codeMsg_.clear(); }
+    return;
+  }
+  if (mode_ == Mode::Chat) {
+    if (ch >= 0x20 && ch <= 0x7E && chatBuf_.size() < Chat::kMaxText && !(ch == ' ' && (chatBuf_.empty() || chatBuf_.back() == ' '))) { chatBuf_ += ch; chatMsg_.clear(); }
     return;
   }
   if (mode_ != Mode::Name || nameBuf_.size() >= kMaxNameLen) return;
@@ -107,6 +111,7 @@ UiAction Ui::handleKey(Key k) {
   if (k == Key::None) return UiAction::None;
   if (mode_ == Mode::Name) return handleNameKey(k);
   if (mode_ == Mode::Code) return handleCodeKey(k);
+  if (mode_ == Mode::Chat) return handleChatKey(k);
   if (mode_ == Mode::ConfirmReset) {
     if (k == Key::Enter) promptName(true); else mode_ = Mode::Normal;
     return UiAction::None;
@@ -118,33 +123,56 @@ UiAction Ui::handleKey(Key k) {
   }
   switch (k) {
     case Key::Esc: case Key::Backspace: case Key::Q: confirmQuit_ = true; break;
-    case Key::N: if (tab == 3) promptName(false); break;
-    case Key::R: if (tab == 3) mode_ = Mode::ConfirmReset; break;
-    case Key::K: if (tab == 3) { mode_ = Mode::Code; codeBuf_.clear(); codeMsg_.clear(); } break;
-    case Key::Left: tab = (tab + 3) % 4; break;
-    case Key::Right: case Key::Tab: tab = (tab + 1) % 4; break;
-    case Key::N1: tab = 0; break;
-    case Key::N2: tab = 1; break;
-    case Key::N3: tab = 2; break;
-    case Key::N4: tab = 3; break;
-    case Key::M: settings.sound = !settings.sound; break;
+    case Key::N: if (tab == PgSettings) promptName(false); break;
+    case Key::R: if (tab == PgSettings) mode_ = Mode::ConfirmReset; break;
+    case Key::K: if (tab == PgSettings) { mode_ = Mode::Code; codeBuf_.clear(); codeMsg_.clear(); } break;
+    case Key::E: if (tab == PgSettings) { settings.eco = !settings.eco; settingsDirty_ = true; } break;
+    case Key::B:
+      if (tab == PgChat) {
+        const auto& m = e_.chat.msgs;
+        int idx = static_cast<int>(m.size()) - 1 - chatSel_;
+        if (idx >= 0 && idx < static_cast<int>(m.size()) && !m[idx].mine) {
+          std::string who = m[idx].name;
+          if (e_.chat.block(m[idx].from)) {
+            for (size_t i = m.size(); i-- > 0;) if (m[i].from == m[idx].from) { e_.chat.msgs.erase(e_.chat.msgs.begin() + i); }   // hide their old messages too
+            chatSel_ = 0; chatTop_ = 0; saveReq_ = true;
+            toast(EventKind::Info, "Blocked " + who, nowMs_, 2500);
+          }
+        }
+      }
+      break;
+    case Key::Left: tab = (tab + kPageCount - 1) % kPageCount; break;
+    case Key::Right: case Key::Tab: tab = (tab + 1) % kPageCount; break;
+    case Key::N1: tab = PgCiv; break;
+    case Key::N2: tab = PgPeers; break;
+    case Key::N3: tab = PgChat; break;
+    case Key::N4: tab = PgLog; break;
+    case Key::N5: tab = PgStats; break;
+    case Key::N6: tab = PgSettings; break;
+    case Key::M: settings.sound = !settings.sound; settingsDirty_ = true; break;
+    case Key::Enter:
+      if (tab == PgChat) { mode_ = Mode::Chat; chatBuf_.clear(); chatMsg_.clear(); }
+      else if (tab == PgSettings) { auto rows = settingsRows(); if (setSel_ < static_cast<int>(rows.size())) activateSetting(rows[setSel_].action); }
+      break;
     case Key::Up:
-      if (tab == 1) peerSel_ = std::max(0, peerSel_ - 1);
-      else if (tab == 2) logScroll_ = std::max(0, logScroll_ - 1);
-      else if (tab == 3) settings.volume = std::min(3, settings.volume + 1);
+      if (tab == PgPeers) peerSel_ = std::max(0, peerSel_ - 1);
+      else if (tab == PgChat) chatSel_ = std::min(std::max(0, static_cast<int>(e_.chat.msgs.size()) - 1), chatSel_ + 1);
+      else if (tab == PgLog) logScroll_ = std::max(0, logScroll_ - 1);
+      else if (tab == PgSettings) setSel_ = std::max(0, setSel_ - 1);
       break;
     case Key::Down:
-      if (tab == 1) peerSel_ = std::min(std::max(0, static_cast<int>(e_.dip.peers.size()) - 1), peerSel_ + 1);
-      else if (tab == 2) logScroll_ = std::min(std::max(0, static_cast<int>(e_.log.events.size()) - 1), logScroll_ + 1);
-      else if (tab == 3) settings.volume = std::max(0, settings.volume - 1);
+      if (tab == PgPeers) peerSel_ = std::min(std::max(0, static_cast<int>(e_.dip.peers.size()) - 1), peerSel_ + 1);
+      else if (tab == PgChat) chatSel_ = std::max(0, chatSel_ - 1);
+      else if (tab == PgLog) logScroll_ = std::min(std::max(0, static_cast<int>(e_.log.events.size()) - 1), logScroll_ + 1);
+      else if (tab == PgSettings) setSel_ = std::min(static_cast<int>(settingsRows().size()) - 1, setSel_ + 1);
       break;
     default: break;
   }
   return UiAction::None;
 }
 
-void Ui::toast(EventKind kind, const std::string& text, uint32_t nowMs) {
-  toasts_.push_back({kind, text, nowMs + 5000});
+void Ui::toast(EventKind kind, const std::string& text, uint32_t nowMs, uint32_t durationMs) {
+  toasts_.push_back({kind, text, nowMs + durationMs});
   if (toasts_.size() > 4) toasts_.pop_front();
 }
 
@@ -153,32 +181,60 @@ void Ui::drawHeader(Canvas& c, const RadioInfo& r) {
   c.rect(0, 0, c.w(), 15, col::panel);
   c.hline(0, 15, c.w(), col::line);
   c.text(4, 1, Canvas::fit(e_.civ.name, c.w() / 2 - 10), col::text);
-  std::string right = r.status;
+  int xr = c.w() - 4;
+  if (r.battery >= 0) {                                   // battery: "87%", "87%+" while charging; red at 15% or less
+    char b[12];
+    std::snprintf(b, sizeof b, r.charging ? "%d%%+" : "%d%%", std::min(100, r.battery));
+    uint16_t bc = r.charging ? col::good : r.battery <= kEcoAutoBattery ? col::bad : r.battery <= 30 ? col::warn : col::text;
+    c.textRight(xr, 1, b, bc);
+    xr -= c.textWidth(b) + 6;
+  }
+  if (ecoOn_) { c.textRight(xr, 1, "ECO", col::good); xr -= c.textWidth("ECO") + 6; }
   uint16_t rc = (r.lora || r.ble) ? col::good : col::bad;
-  c.textRight(c.w() - 4, 1, right, rc);
+  c.textRight(xr, 1, r.status, rc);
 }
 
 void Ui::drawTabs(Canvas& c, const RadioInfo&) {
-  static const char* names[] = {"1 Civ", "2 Peers", "3 Log", "4 Radio"};
   c.rect(0, c.h() - 14, c.w(), 14, col::panel);
   c.hline(0, c.h() - 14, c.w(), col::line);
+  const size_t np = e_.dip.peers.size();
+  const uint32_t unread = e_.chat.unread;
+  // Three label sets, from roomy to compact. The set is chosen for the worst case (a two-digit peer count and the unread
+  // star) so the bar does not change shape while you play.
+  static const char* const labels[3][kPageCount] = {{"1 Civ", "2 Peers", "3 Chat", "4 Log", "5 Stats", "6 Settings"},
+                                                    {"1 Civ", "2 Peers", "3 Chat", "4 Log", "5 Stats", "6 Set"},
+                                                    {"1Civ", "2Peer", "3Chat", "4Log", "5Stat", "6Set"}};
+  static const int kPad[3] = {10, 8, 4}, kGap[3] = {4, 3, 2};
+  int use = 2;
+  for (int s = 0; s < 3; s++) {
+    int total = 0;
+    for (int i = 0; i < kPageCount; i++) {
+      std::string n = labels[s][i];
+      if (i == PgPeers) n += "(24)";
+      if (i == PgChat) n += "*";
+      total += c.textWidth(n) + kPad[s] + kGap[s];
+    }
+    if (total <= c.w() - 4) { use = s; break; }
+  }
   int x = 4;
-  for (int i = 0; i < 4; i++) {
-    std::string n = names[i];
-    if (i == 1 && !e_.dip.peers.empty()) n += "(" + std::to_string(e_.dip.peers.size()) + ")";
-    int w = c.textWidth(n) + 10;
+  for (int i = 0; i < kPageCount; i++) {
+    std::string n = labels[use][i];
+    if (i == PgPeers && np) n += "(" + std::to_string(np) + ")";
+    if (i == PgChat && unread) n += "*";
+    int w = c.textWidth(n) + kPad[use];
     if (i == tab) c.rect(x - 3, c.h() - 13, w, 13, col::line);
-    c.text(x + 2, c.h() - 13, n, i == tab ? col::accent : col::dim);
-    x += w + 4;
+    c.text(x + kPad[use] / 2 - 1, c.h() - 13, n, i == tab ? col::accent : (i == PgChat && unread) ? col::good : col::dim);
+    x += w + kGap[use];
   }
 }
 
 void Ui::drawCiv(Canvas& c, uint32_t nowMs) {
+  if (ecoOn_) nowMs &= ~1023u;                              // Eco: the village moves in slow one-second steps
   const Civilization& v = e_.civ;
   const bool tight = c.h() < 150;
   const int st = tight ? 11 : 13;
   const int top = 17, bottom = c.h() - 15;                 // between header and tab bar
-  const int stats = st * 4 + 2;                            // techs, pop, resources, research
+  const int stats = st * 5 + 3;                            // techs, pop, resources (2 rows), research
   const int eraRow = tight ? st : 20;
   int y = top;
   char b[64];
@@ -210,12 +266,19 @@ void Ui::drawCiv(Canvas& c, uint32_t nowMs) {
   c.bar(bx + 22, y + 4, std::max(20, popBar), 6, v.popf / std::max(1.f, v.popCap()), v.starving ? col::bad : col::good);
   y += st;
   static const uint16_t rc[] = {col::food, col::wood, col::stone, col::metal, col::know};
-  const int cell = (c.w() - 8) / RES_COUNT;
-  for (int r = 0; r < RES_COUNT; r++) {
-    std::string t = std::string(1, resName(r)[0]) + fmtNum(v.res[r]);
-    c.text(4 + r * cell, y, t, rc[r]);
+  {
+    // Resources in two rows of up to three, with their full names (Knowledge shortens to Know if the column is narrow).
+    const int colW = (c.w() - 8) / 3, sp = Canvas::charW(Font::Small);
+    for (int r = 0; r < RES_COUNT; r++) {
+      const std::string num = fmtNum(v.res[r]);
+      std::string name = resName(r);
+      if (c.textWidth(name) + sp + c.textWidth(num) > colW - 2) name = name.substr(0, 4);
+      int x = 6 + (r % 3) * colW, yy = y + (r / 3) * st;
+      x = c.text(x, yy, name, rc[r]);
+      c.text(x + sp, yy, num, col::text);
+    }
+    y += st * 2;
   }
-  y += st;
   std::string research = sealed ? (e_.sealedEra.lines.size() > 2 ? e_.sealedEra.lines[2] : std::string()) : collective ? std::string("You are one with the whole.") : v.targetTech >= 0 ? std::string("Researching ") + techDef(v.targetTech).name : "Choosing next goal...";
   c.text(6, y, Canvas::fit(research, c.w() - 12), col::gold);
 }
@@ -286,29 +349,6 @@ void Ui::drawLog(Canvas& c) {
   if (logScroll_ > 0) c.textRight(c.w() - 4, 18, "^ newer", col::dim);
 }
 
-void Ui::drawRadio(Canvas& c, const RadioInfo& r) {
-  const bool tight = c.h() < 150;
-  const int st = tight ? 11 : 13;
-  int y = tight ? 18 : 20;
-  auto row = [&](const char* k, const std::string& v, uint16_t vc) { c.text(8, y, k, col::dim); c.text(110, y, Canvas::fit(v, c.w() - 116), vc); y += st; };
-  row("Radio", r.status, (r.lora || r.ble) ? col::good : col::bad);
-  row("LoRa", r.lora ? "active" : "not available", r.lora ? col::good : col::dim);
-  row("Bluetooth", r.ble ? "active" : "not available", r.ble ? col::good : col::dim);
-  row("Dropped", std::to_string(r.droppedFrames) + " frames", col::text);
-  char b[80];
-  if (r.gpsFix) { std::snprintf(b, sizeof b, "%.4f, %.4f (%d sats)", r.lat, r.lon, r.sats); row("GPS", b, col::good); }
-  else if (r.gpsAlive) { std::snprintf(b, sizeof b, "searching, %d sats", r.sats); row("GPS", b, col::warn); }
-  else row("GPS", "no data", col::dim);
-  row("Sound", settings.sound ? std::string("on, volume ") + std::to_string(settings.volume) : "muted", settings.sound ? col::text : col::dim);
-  if (e_.upd.version) row("Balance pack", "v" + std::to_string(e_.upd.version), col::text);
-  if (!r.note.empty()) { y += 2; size_t n = 0; for (auto& l : wrap(r.note, (c.w() - 16) / 6)) { if (tight && n++ >= 1) break; c.text(8, y, l, col::warn); y += 12; } }
-  if (tight) c.text(6, c.h() - 27, "N name R reset K code M mute Esc quit", col::dim);
-  else {
-    c.text(8, c.h() - 42, "N rename   R reset   K enter code", col::dim);
-    c.text(8, c.h() - 28, "M mute   F/X volume   Esc quit", col::dim);
-  }
-}
-
 void Ui::drawToast(Canvas& c, uint32_t nowMs) {
   while (!toasts_.empty() && nowMs > toasts_.front().untilMs) toasts_.pop_front();
   if (toasts_.empty()) return;
@@ -372,13 +412,17 @@ void Ui::drawQuit(Canvas& c) {
 }
 
 void Ui::render(Canvas& c, uint32_t nowMs, uint32_t nowS, const RadioInfo& radio) {
-  nowS_ = nowS;
+  nowS_ = nowS; nowMs_ = nowMs; radio_ = radio;
+  ecoOn_ = settings.eco || (radio.battery >= 0 && radio.battery <= kEcoAutoBattery && !radio.charging);
   c.clear();
+  if (tab == PgChat) e_.chat.markRead();
   switch (tab) {
     case 0: drawCiv(c, nowMs); break;
     case 1: drawPeers(c, nowS); break;
-    case 2: drawLog(c); break;
-    default: drawRadio(c, radio); break;
+    case 2: drawChat(c); break;
+    case 3: drawLog(c); break;
+    case 4: drawStats(c); break;
+    default: drawSettings(c); break;
   }
   drawHeader(c, radio);
   drawTabs(c, radio);
@@ -386,6 +430,7 @@ void Ui::render(Canvas& c, uint32_t nowMs, uint32_t nowS, const RadioInfo& radio
   if (mode_ == Mode::ConfirmReset) drawReset(c);
   if (mode_ == Mode::Name) drawName(c, nowMs);
   if (mode_ == Mode::Code) drawCode(c, nowMs);
+  if (mode_ == Mode::Chat) drawChatBox(c, nowMs);
   if (confirmQuit_) drawQuit(c);
 }
 

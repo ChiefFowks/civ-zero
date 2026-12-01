@@ -50,6 +50,9 @@ std::vector<int16_t> makeTone(EventKind kind, int volume) {
     case EventKind::Danger:
       note(o, 330, 196, 260, a, 5, 40); note(o, 330, 196, 260, a, 5);
       break;
+    case EventKind::Message:
+      note(o, 1174.7, 1174.7, 60, a, 1, 30); note(o, 1568, 1568, 90, a, 1);     // a short, soft two-note blip
+      break;
     default: break;
   }
   return o;

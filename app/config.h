@@ -17,6 +17,8 @@ struct AppConfig {
   int mirrorPort = 47890;
   std::string audioDevice = "plughw:CARD=ES8389Audio,DEV=0";
   std::string gpsDevice = "/dev/serial0";
+  std::string ledDevice;                           // name of a /sys/class/leds entry to blink; empty = detect, "off" = never
+  std::string updateUrl = "https://cardputer-zero-repo.oss-cn-shenzhen.aliyuncs.com/packages/dists/stable/main/binary-arm64/Packages";   // store package list; "off" = no update check
   std::string dataDir;                             // empty = ~/.local/share/civ-zero
 };
 

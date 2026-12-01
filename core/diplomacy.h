@@ -7,8 +7,11 @@
 #include "civ.h"
 #include "attest.h"
 #include "protocol.h"
+#include "stats.h"
 
 namespace cz {
+
+class Chat;
 
 struct DipTunables {  // seconds; tests shrink these
   uint32_t beaconIntervalS = 30;
@@ -55,6 +58,8 @@ class Diplomacy {
   uint32_t shieldUntilS = 0, lastRaidSentS = 0, lastRaidedS = 0, nextBeaconS = 0;
   uint16_t nextId = 1;
 
+  Stats* stats = nullptr;             // lifetime counters (owned by the Engine)
+  Chat* chat = nullptr;               // public messages (owned by the Engine)
   Attestation* att = nullptr;         // developer-attestation handler (set by Engine)
   void sendRaw(uint8_t type, uint32_t dst, const std::vector<uint8_t>& payload) { send(type, dst, payload); }
   void reset();                       // forget every peer and pending exchange (new civilization)

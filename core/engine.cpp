@@ -17,6 +17,12 @@ Engine::Engine(uint32_t seed) : rng(seed), civ(Civilization::create(rng)), dip(c
   std::memcpy(attest.pub, kAttestPub, 32);
   if (kSealedBlobLen > 0) sealedBlob.assign(kSealedBlob, kSealedBlob + kSealedBlobLen);
   dip.att = &attest;
+  dip.stats = &stats;
+  dip.chat = &chat;
+  chat.stats = &stats; chat.log = &log;
+  chat.send = [this](uint8_t type, uint32_t dst, const std::vector<uint8_t>& pl) { dip.sendRaw(type, dst, pl); };
+  chat.selfId = [this]() { return civ.id; };
+  chat.nameOf = [this](uint32_t id) { const Peer* p = dip.find(id); return p ? p->name : std::string(); };
   attest.send = [this](uint8_t type, uint32_t dst, const std::vector<uint8_t>& pl) { dip.sendRaw(type, dst, pl); };
   attest.selfId = [this]() { return civ.id; };
   attest.onGift = [this](uint32_t, uint32_t) { applyGift(); };
@@ -94,6 +100,8 @@ void Engine::resetCivilization(const std::string& name) {
   if (!n.empty()) civ.name = n;
   dip.reset();
   sealedEra = SealedEra{}; attest.clearSecret(); member = false;   // used codes stay used
+  stats = Stats{};                                // new civilization, new numbers (the block list stays)
+  chat.clearMessages();
   log.events.clear();
   log.tick = 0;
   log.emitf(EventKind::Info, "A new people awaken in the Stone Age: %s", civ.name.c_str());
@@ -111,11 +119,13 @@ bool Engine::rename(const std::string& name) {
 void Engine::tick() {
   if (sealedEra.active || member) {               // special mode: fixed rules
     civ.tick++; log.tick = civ.tick; civ.starving = false;
+    stats.peakPop = std::max(stats.peakPop, static_cast<uint32_t>(civ.pop()));
     civ.popf = std::min(civ.popf * 1.0002f + 5.f, 4.0e7f);
     for (int r = 0; r < RES_COUNT; r++) civ.res[r] = std::max(civ.res[r], 1.0e6f);
     return;
   }
   civ.step(rng, log, dip.allyCount(), dip.threatened(lastNowS_));
+  stats.peakPop = std::max(stats.peakPop, static_cast<uint32_t>(civ.pop()));
 }
 
 void Engine::poll(uint32_t nowS) {
@@ -159,6 +169,7 @@ std::vector<uint8_t> Engine::serialize() const {
   w.u8(attest.signer ? 1 : 0); if (attest.signer) for (int i = 0; i < 32; i++) w.u8(attest.seed[i]);
   w.u8(static_cast<uint8_t>(attest.seen.size())); for (auto& s : attest.seen) { w.u32(s.id); w.u32(s.lastS); }
   w.u8(member ? 1 : 0);
+  w.u8('T'); stats.write(w); chat.write(w);       // statistics + chat block list (absent in older saves)
   w.u32(crc32(w.buf.data(), w.buf.size()));
   return w.buf;
 }
@@ -176,6 +187,7 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
   uint32_t packVersion = r.u32();
   if (!r.ok()) return false;
   std::vector<uint64_t> newRedeemed; std::vector<Attestation::Seen> newSeen; bool hasSeed = false, wasMember = false; uint8_t seed[32] = {0};
+  Stats newStats; Chat newChat;
   if (r.remaining() > 0) {
     if (r.u8() != 'X') return false;
     for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) newRedeemed.push_back(r.u64());
@@ -183,6 +195,9 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
     for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) { Attestation::Seen s; s.id = r.u32(); s.lastS = r.u32(); newSeen.push_back(s); }
     wasMember = r.remaining() ? r.u8() == 1 : false;
     if (!r.ok()) return false;
+    if (r.remaining() > 0) {
+      if (r.u8() != 'T' || !newStats.read(r) || !newChat.read(r)) return false;
+    }
   }
   rng = newRng; civ = newCiv;
   dip.peers = tmp.peers;
@@ -191,6 +206,7 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
   dip.outbox.clear();
   upd.version = packVersion;
   redeemed_ = newRedeemed; attest.seen = newSeen; member = wasMember;
+  stats = newStats; chat.blocked = newChat.blocked; chat.clearMessages();
   sealedEra = SealedEra{}; attest.clearSecret();
   if (hasSeed) activateSecret(seed, false);       // restore
   std::memset(seed, 0, sizeof seed);

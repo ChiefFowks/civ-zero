@@ -14,6 +14,8 @@
 #include "../radio/sx1262.h"
 #include "../radio/sx1262_linux.h"
 #include "config.h"
+#include "updatecheck.h"
+#include "version.h"
 #include "mirror.h"
 #include "platform_linux.h"
 #include "ui.h"
@@ -52,7 +54,7 @@ static bool parseArgs(int argc, char** argv, Args& a) {
     else if (s == "--no-radio") a.noRadio = true;
     else if (s == "--no-gps") a.noGps = true;
     else if (s == "--no-sound") a.noSound = true;
-    else if (s == "--version") { std::printf("civ-zero 1.0.0\n"); std::exit(0); }
+    else if (s == "--version") { std::printf("civ-zero %s\n", kAppVersion); std::exit(0); }
     else {
       std::fprintf(stderr, "usage: civ-zero [--config F] [--data DIR] [--tick-seconds N] [--no-radio] [--no-gps] [--no-sound]\n"
                            "                [--mirror] [--no-fb] [--no-keys] [--seconds N] [--ppm FILE] [--version]\n");
@@ -95,7 +97,7 @@ int main(int argc, char** argv) {
   if (args.noSound) cfg.sound = false;
   std::string dataDir = !args.data.empty() ? args.data : !cfg.dataDir.empty() ? cfg.dataDir : home + "/.local/share/civ-zero";
   if (!makeDirs(dataDir)) { std::fprintf(stderr, "cannot create %s\n", dataDir.c_str()); return 2; }
-  const std::string savePath = dataDir + "/save.bin", lastRunPath = dataDir + "/lastrun", updatePath = dataDir + "/update.czpack";
+  const std::string settingsPath = dataDir + "/settings.cfg", savePath = dataDir + "/save.bin", lastRunPath = dataDir + "/lastrun", updatePath = dataDir + "/update.czpack";
 
   // ---- game state
   Engine eng(randomSeed());
@@ -138,8 +140,20 @@ int main(int argc, char** argv) {
   Ui ui(eng);
   ui.settings.sound = cfg.sound;
   ui.settings.volume = cfg.volume;
+  { std::ifstream sf(settingsPath); if (sf) { std::string txt((std::istreambuf_iterator<char>(sf)), std::istreambuf_iterator<char>()); settingsFromText(txt, ui.settings); } }
+  if (args.noSound) ui.settings.sound = false;
+  LedOut led(cfg.ledDevice);
+  LedPlayer ledPlayer;
+  LedPlayer::State ledShown;
   if (firstRun && !args.noKeys && (kb.isOpen() || args.mirror || cfg.mirror)) ui.promptName(true, true);   // new game: choose a name
+  UpdateCheck updater;
+  ui.updatesSupported = cfg.updateUrl != "off" && validUpdateUrl(cfg.updateUrl);
+  bool startupCheckDone = false;
   Canvas canvas;
+  Backlight backlight;
+  BatteryReading battery = readBattery();
+  uint32_t lastBattery = monotonicMs();
+  bool ecoPrev = false;
 
   const uint32_t tickMs = cfg.secondsPerTick * 1000u;
   uint32_t start = monotonicMs(), lastMs = start, tickAcc = 0, lastPoll = 0, lastDraw = 0, lastSave = start;
@@ -168,6 +182,7 @@ int main(int argc, char** argv) {
     for (const Event& e : alerts.q) {
       ui.toast(e.kind, e.text, now);
       if (ui.settings.sound) spk.play(e.kind, ui.settings.volume);
+      if (ui.settings.led) ledPlayer.trigger(e.kind, now);
     }
     alerts.q.clear();
     spk.reap();
@@ -177,15 +192,42 @@ int main(int argc, char** argv) {
       if (ui.textMode() && ev.ch) ui.handleChar(ev.ch);
       else if (ui.handleKey(ev.key) == UiAction::Quit) quit = true;
     };
-    for (const KeyEvent& ev : kb.poll()) feed(ev);
-    for (const KeyEvent& ev : mirror.takeEvents()) feed(ev);
-    if (ui.takeSaveRequest()) { eng.saveFile(savePath); writeLastRun(lastRunPath, wall); alerts.q.clear(); }
+    bool keyed = false;
+    for (const KeyEvent& ev : kb.poll()) { feed(ev); keyed = true; }
+    for (const KeyEvent& ev : mirror.takeEvents()) { feed(ev); keyed = true; }
+    if (now - lastBattery >= 15000) { battery = readBattery(); lastBattery = now; }
+    const bool eco = ui.ecoActive();                    // Eco: about one screen update a second, a longer nap per loop, dimmer backlight
+    if (eco != ecoPrev) { backlight.setEco(eco); ecoPrev = eco; lastDraw = 0; }
+    if (ui.updatesSupported) {                           // store update check: on start (if allowed) and when asked in Settings
+      if (!startupCheckDone && now - start > 8000) { startupCheckDone = true; if (ui.settings.checkUpdates) { ui.update.state = StoreUpdate::Checking; updater.start(cfg.updateUrl, "civ-zero", now); } }
+      if (ui.takeUpdateRequest()) { startupCheckDone = true; if (!updater.start(cfg.updateUrl, "civ-zero", now)) { ui.update.state = StoreUpdate::Failed; ui.update.error = updater.error().empty() ? "busy" : updater.error(); } }
+      if (updater.state() == UpdateCheck::State::Checking) updater.poll(now);
+      if (updater.state() == UpdateCheck::State::Done) {
+        ui.update.latest = updater.latest();
+        bool newer = compareVersions(updater.latest(), kAppVersion) > 0;
+        ui.update.state = newer ? StoreUpdate::Available : StoreUpdate::UpToDate;
+        if (newer) { ui.toast(EventKind::Info, "Update v" + updater.latest() + " is in the store", now, 8000); if (ui.settings.sound) spk.play(EventKind::Discovery, ui.settings.volume); }
+        else if (ui.tab == PgSettings) ui.toast(EventKind::Info, "You have the latest version", now, 3000);
+        updater.abort(); startupCheckDone = true;
+      } else if (updater.state() == UpdateCheck::State::Failed) {
+        ui.update.state = StoreUpdate::Failed; ui.update.error = updater.error();
+        updater.abort();
+      }
+    }
+    if (ui.takeSaveRequest()) { bool ok = eng.saveFile(savePath); writeLastRun(lastRunPath, wall); alerts.q.clear(); if (!ok) ui.notifySaved(false, now); }
+    if (ui.takeSettingsChanged()) { std::ofstream sf(settingsPath, std::ios::trunc); if (sf) sf << settingsToText(ui.settings); }
+    {                                                    // LED: follow the pattern; switch it off at once if the player turned LEDs off
+      if (!ui.settings.led) ledPlayer.stop();
+      LedPlayer::State st = ledPlayer.update(now);
+      if (st.on != ledShown.on || st.color.r != ledShown.color.r || st.color.g != ledShown.color.g || st.color.b != ledShown.color.b) { led.set(st); ledShown = st; }
+    }
 
-    if (now - lastDraw >= 100) {
+    if (keyed || now - lastDraw >= (eco ? 1000u : 100u)) {
       lastDraw = now;
       RadioInfo ri;
       ri.status = mgr.status(); ri.lora = mgr.active(RadioKind::Lora); ri.ble = mgr.active(RadioKind::Ble);
       ri.droppedFrames = mgr.dropped();
+      ri.battery = battery.percent; ri.charging = battery.charging; ri.ledFound = led.available();
       ri.gpsAlive = gpsOn && now - gpsLastByteMs < 5000;
       ri.gpsFix = ri.gpsAlive && gps.fix().valid; ri.lat = gps.fix().lat; ri.lon = gps.fix().lon; ri.sats = gps.fix().sats;
       if (!args.noRadio) {
@@ -198,9 +240,9 @@ int main(int argc, char** argv) {
       mirror.publish(canvas);
     }
 
-    if (now - lastSave >= 60000) { eng.saveFile(savePath); writeLastRun(lastRunPath, wall); lastSave = now; }
+    if (now - lastSave >= 60000) { bool ok = eng.saveFile(savePath); writeLastRun(lastRunPath, wall); lastSave = now; ui.notifySaved(ok, now); lastDraw = 0; }
     if (args.seconds > 0 && now - start >= static_cast<uint32_t>(args.seconds) * 1000u) break;
-    ::usleep(25000);
+    ::usleep(eco ? 80000 : 25000);
   }
 
   // ---- shutdown

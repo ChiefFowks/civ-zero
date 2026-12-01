@@ -13,9 +13,162 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <fstream>
 
 namespace cz {
+
+namespace {
+bool readText(const std::string& path, std::string& out) {
+  std::ifstream f(path);
+  if (!f) return false;
+  std::getline(f, out);
+  return true;
+}
+}  // namespace
+
+BatteryReading readBattery(const std::string& root) {
+  BatteryReading best;
+  DIR* d = opendir(root.c_str());
+  if (!d) return best;
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    std::string base = root + "/" + e->d_name, type, cap, status;
+    if (!readText(base + "/type", type) || type != "Battery") continue;
+    if (!readText(base + "/capacity", cap) || cap.empty()) continue;
+    char* end = nullptr;
+    long v = std::strtol(cap.c_str(), &end, 10);
+    if (end == cap.c_str() || v < 0 || v > 100) continue;
+    best.percent = static_cast<int>(v);
+    readText(base + "/status", status);
+    best.charging = status == "Charging" || status == "Full";     // on a charger either way
+    break;
+  }
+  closedir(d);
+  return best;
+}
+
+LedOut::LedOut(const std::string& nameOverride, const std::string& root) {
+  if (nameOverride == "off") return;
+  auto lower = [](std::string s) { for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32); return s; };
+  // Names that are not user LEDs. "5v", "usb", "grove", "ext_" and "default" are power rails / pin functions on the
+// CardputerZero (ext_5v_out, grove_5v_out, ext_usb_gpio_fun, grove_fun, default-on): switching those would cut power to
+// the LoRa cap or the Grove port, so they are never touched, even with an override.
+static const char* skip[] = {"charg", "batt", "mmc", "disk", "cpu", "heartbeat", "wifi", "wlan", "bluetooth", "net", "backlight", "lcd", "screen", "kbd", "mute", "mic",
+                               "capslock", "numlock", "scrolllock", "5v", "usb", "grove", "ext_", "default", "fun", "power", "pwr", "fan", "vbus", "rail", "gpio"};
+  std::vector<Chan> rgb, any;
+  DIR* d = opendir(root.c_str());
+  if (!d) return;
+  std::vector<std::string> names;
+  while (dirent* e = readdir(d)) if (e->d_name[0] != '.') names.push_back(e->d_name);
+  closedir(d);
+  std::sort(names.begin(), names.end());
+  for (const std::string& nm : names) {
+    if (!nameOverride.empty() && nm != nameOverride) continue;
+    std::string ln = lower(nm), base = root + "/" + nm, m;
+    bool skipIt = false;
+    for (const char* sk : skip) {
+      static const char* const kNever[] = {"5v", "usb", "grove", "ext_", "default", "fun", "power", "pwr", "fan", "vbus", "rail", "gpio"};
+      bool never = false;
+      for (const char* nv : kNever) if (std::string(sk) == nv) never = true;
+      if ((nameOverride.empty() || never) && ln.find(sk) != std::string::npos) skipIt = true;
+    }
+    if (skipIt || !readText(base + "/max_brightness", m)) continue;
+    Chan c; c.path = base + "/brightness"; c.max = std::max(1L, std::strtol(m.c_str(), nullptr, 10));
+    std::string cur;
+    if (!readText(c.path, cur)) continue;
+    // A LED with a hardware trigger (disk activity, heartbeat...) is only used when named explicitly; we then take the
+    // trigger over (set it to none) and give it back on exit.
+    c.triggerPath = base + "/trigger";
+    std::string trig;
+    if (readText(c.triggerPath, trig)) {
+      size_t a = trig.find('['), b = trig.find(']');
+      std::string active = (a != std::string::npos && b != std::string::npos && b > a) ? trig.substr(a + 1, b - a - 1) : std::string();
+      if (!active.empty() && active != "none") {
+        if (nameOverride.empty() && nm != "ACT") continue;   // ACT is the CardputerZero's red LED by the 1 key: used by default
+        c.prevTrigger = active;
+      }
+    } else c.triggerPath.clear();
+    if (ln.find("red") != std::string::npos) { c.color = 0; rgb.push_back(c); }
+    else if (ln.find("green") != std::string::npos) { c.color = 1; rgb.push_back(c); }
+    else if (ln.find("blue") != std::string::npos) { c.color = 2; rgb.push_back(c); }
+    else any.push_back(c);
+  }
+  if (!rgb.empty()) chan_ = rgb;
+  else if (!any.empty()) chan_.push_back(any.front());
+  for (Chan& c : chan_) {
+    if (!c.prevTrigger.empty()) { std::ofstream t(c.triggerPath); if (t) t << "none\n"; }
+    write(c, 0);
+  }
+  chan_.erase(std::remove_if(chan_.begin(), chan_.end(), [](const Chan& c) { return c.last != 0; }), chan_.end());   // keep only LEDs we could write
+}
+
+LedOut::~LedOut() {
+  off();
+  for (Chan& c : chan_) if (!c.prevTrigger.empty()) { std::ofstream t(c.triggerPath); if (t) t << c.prevTrigger << "\n"; }
+}
+
+void LedOut::write(Chan& c, long v) {
+  if (v == c.last) return;
+  std::ofstream f(c.path);
+  if (!f) { c.last = -2; return; }
+  f << v << "\n";
+  f.flush();
+  c.last = f ? v : -2;
+}
+
+void LedOut::set(const LedPlayer::State& s) {
+  for (Chan& c : chan_) {
+    long level = 0;
+    if (s.on) {
+      int v = c.color == 0 ? s.color.r : c.color == 1 ? s.color.g : c.color == 2 ? s.color.b : 255;
+      level = v > 0 ? std::max(1L, c.max * v / 255) : 0;
+    }
+    write(c, level);
+  }
+}
+
+void LedOut::off() { for (Chan& c : chan_) write(c, 0); }
+
+Backlight::Backlight(std::string root) {
+  DIR* d = opendir(root.c_str());
+  if (!d) return;
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] == '.') continue;
+    std::string base = root + "/" + e->d_name, m;
+    if (!readText(base + "/max_brightness", m)) continue;
+    long mx = std::strtol(m.c_str(), nullptr, 10);
+    if (mx < 2) continue;
+    max_ = mx;
+    path_ = base + "/brightness";
+    break;
+  }
+  closedir(d);
+}
+
+void Backlight::setEco(bool on) {
+  if (path_.empty()) return;
+  if (on && !dimmed_) {
+    std::string cur;
+    if (!readText(path_, cur)) return;
+    orig_ = std::strtol(cur.c_str(), nullptr, 10);
+    long target = std::max(1L, max_ / 4);
+    if (orig_ <= target) return;                                  // already dim: leave it
+    std::ofstream f(path_);
+    if (!f) return;
+    f << target << "\n";
+    dimmed_ = true;
+  } else if (!on) {
+    restore();
+  }
+}
+
+void Backlight::restore() {
+  if (!dimmed_ || path_.empty() || orig_ < 0) { dimmed_ = false; return; }
+  std::ofstream f(path_);
+  if (f) f << orig_ << "\n";
+  dimmed_ = false;
+}
 
 uint32_t monotonicMs() {
   timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -80,11 +233,15 @@ Key Keyboard::mapKey(int code) {
     case KEY_2: return Key::N2;
     case KEY_3: return Key::N3;
     case KEY_4: return Key::N4;
+    case KEY_5: return Key::N5;
+    case KEY_6: return Key::N6;
+    case KEY_B: return Key::B;
     case KEY_M: return Key::M;
     case KEY_Q: return Key::Q;
     case KEY_R: return Key::R;
     case KEY_N: return Key::N;
     case KEY_K: return Key::K;
+    case KEY_E: return Key::E;
     default: return Key::None;
   }
 }

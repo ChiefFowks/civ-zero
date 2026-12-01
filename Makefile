@@ -1,6 +1,6 @@
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -I.
-CORE     := core/civ.cpp core/diplomacy.cpp core/engine.cpp core/ed25519.cpp core/update.cpp core/codes.cpp core/seal.cpp core/attest.cpp
+CORE     := core/civ.cpp core/diplomacy.cpp core/engine.cpp core/ed25519.cpp core/update.cpp core/codes.cpp core/seal.cpp core/attest.cpp core/chat.cpp
 RADIO    := radio/serial_port.cpp radio/lora_radio.cpp radio/ble_frag.cpp radio/ble_hci.cpp radio/ble_ad.cpp radio/radio_manager.cpp radio/sx1262.cpp radio/sx1262_linux.cpp radio/gps.cpp
 
 all: build/civ-zero build/test_core build/test_radio build/test_app build/sim_demo build/czpack_check
@@ -17,7 +17,7 @@ build/test_radio: tests/test_radio.cpp tests/sim_radio.h $(CORE) $(RADIO) $(wild
 build/hwprobe: tools/hwprobe.cpp radio/gps.cpp radio/sx1262.cpp radio/sx1262_linux.cpp radio/ble_hci.cpp radio/ble_ad.cpp radio/ble_frag.cpp $(wildcard radio/*.h core/*.h)
 	@mkdir -p build && $(CXX) $(CXXFLAGS) tools/hwprobe.cpp radio/gps.cpp radio/sx1262.cpp radio/sx1262_linux.cpp radio/ble_hci.cpp radio/ble_ad.cpp radio/ble_frag.cpp -o $@
 
-APP := app/ui.cpp app/scene.cpp app/tones.cpp app/config.cpp app/platform_linux.cpp app/mirror.cpp
+APP := app/ui.cpp app/ui_pages.cpp app/scene.cpp app/tones.cpp app/config.cpp app/updatecheck.cpp app/platform_linux.cpp app/mirror.cpp
 
 build/civ-zero: app/civ_zero.cpp $(APP) $(CORE) $(RADIO) $(wildcard core/*.h radio/*.h app/*.h)
 	@mkdir -p build && $(CXX) $(CXXFLAGS) app/civ_zero.cpp $(APP) $(CORE) $(RADIO) -o $@

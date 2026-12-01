@@ -8,12 +8,16 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "../app/config.h"
+#include "../app/led.h"
 #include "../app/mirror.h"
 #include "../app/platform_linux.h"
 #include "../app/tones.h"
 #include "../app/ui.h"
+#include "../app/updatecheck.h"
+#include "../app/version.h"
 #include "../app/scene.h"
 #include "../core/attest_key.h"
 #include "../core/codes.h"
@@ -29,11 +33,11 @@ static int g_fail = 0, g_pass = 0;
 static int peak(const std::vector<int16_t>& v) { int p = 0; for (int16_t s : v) p = std::max(p, std::abs(static_cast<int>(s))); return p; }
 
 void test_tones() {
-  EventKind kinds[] = {EventKind::Milestone, EventKind::Discovery, EventKind::Alliance, EventKind::Danger};
+  EventKind kinds[] = {EventKind::Milestone, EventKind::Discovery, EventKind::Alliance, EventKind::Danger, EventKind::Message};
   std::vector<std::vector<int16_t>> t;
   for (EventKind k : kinds) {
     auto v = makeTone(k, 2);
-    CHECK(v.size() > kToneRate / 4 && v.size() < kToneRate * 2);           // a quarter second to two seconds
+    CHECK(v.size() > (k == EventKind::Message ? kToneRate / 10 : kToneRate / 4) && v.size() < kToneRate * 2);   // a quarter second to two seconds (the chat blip is shorter)
     CHECK(peak(v) > 3000 && peak(v) < 32767);                              // audible, never clipping
     t.push_back(v);
   }
@@ -90,18 +94,20 @@ void test_ui_navigation_and_quit() {
   ui.handleKey(Key::Right); CHECK(ui.tab == 1);
   ui.handleKey(Key::Tab); CHECK(ui.tab == 2);
   ui.handleKey(Key::Left); ui.handleKey(Key::Left); CHECK(ui.tab == 0);
-  ui.handleKey(Key::Left); CHECK(ui.tab == 3);                             // wraps
+  ui.handleKey(Key::Left); CHECK(ui.tab == PgSettings);                    // wraps (six pages)
   ui.handleKey(Key::N2); CHECK(ui.tab == 1);
   ui.handleKey(Key::Down); ui.handleKey(Key::Up); CHECK(ui.selectedPeer() == 0);   // no peers: selection stays valid
-  ui.handleKey(Key::N3);
+  ui.handleKey(Key::N4);                                                    // Log
   for (int i = 0; i < 200; i++) ui.handleKey(Key::Down);
   CHECK(ui.logScroll() <= std::max(0, static_cast<int>(e.log.events.size()) - 1));            // scrolling is bounded
   for (int i = 0; i < 400; i++) ui.handleKey(Key::Up);
   CHECK(ui.logScroll() == 0);
-  ui.handleKey(Key::N4);
-  CHECK(ui.settings.volume == 2); ui.handleKey(Key::Up); ui.handleKey(Key::Up); CHECK(ui.settings.volume == 3);
-  for (int i = 0; i < 9; i++) ui.handleKey(Key::Down);
-  CHECK(ui.settings.volume == 0);
+  ui.handleKey(Key::N6);                                                    // Settings: F/X move the selection, Enter changes it
+  RadioInfo r0; Canvas cv0; ui.render(cv0, 0, 1700000000, r0);
+  ui.handleKey(Key::Down); CHECK(ui.settingsSelection() == 1);               // Volume row
+  CHECK(ui.settings.volume == 2); ui.handleKey(Key::Enter); CHECK(ui.settings.volume == 3); ui.handleKey(Key::Enter); CHECK(ui.settings.volume == 0);
+  CHECK(ui.takeSettingsChanged() && !ui.takeSettingsChanged());
+  ui.settings.volume = 2;
   ui.handleKey(Key::M); CHECK(!ui.settings.sound); ui.handleKey(Key::M); CHECK(ui.settings.sound);
 
   // quitting needs confirmation; anything else cancels
@@ -144,7 +150,7 @@ void test_ui_naming_and_reset_flow() {
   std::string before = e.civ.name;
   // keys on other tabs do nothing; on Radio tab N opens rename
   ui.handleKey(Key::N); CHECK(!ui.textMode());
-  ui.tab = 3; ui.handleKey(Key::N); CHECK(ui.textMode());
+  ui.tab = PgSettings; ui.handleKey(Key::N); CHECK(ui.textMode());
   for (char ch : std::string("zed the great-world!!!")) ui.handleChar(ch);
   CHECK(ui.nameBuffer() == "Zed The Grea");                           // capitalised words, 12 character limit, junk ignored
   ui.handleKey(Key::Backspace); ui.handleKey(Key::Backspace); CHECK(ui.nameBuffer() == "Zed The Gr");
@@ -152,18 +158,18 @@ void test_ui_naming_and_reset_flow() {
   ui.handleKey(Key::Enter);
   CHECK(!ui.textMode() && e.civ.name == "Zed The Gr" && ui.takeSaveRequest() && !ui.takeSaveRequest());
   // empty + Enter takes the generated suggestion; Tab rerolls
-  ui.tab = 3; ui.handleKey(Key::N);
+  ui.tab = PgSettings; ui.handleKey(Key::N);
   std::string s1 = ui.nameSuggestion(); ui.handleKey(Key::Tab); std::string s2 = ui.nameSuggestion();
   CHECK(!s1.empty() && !s2.empty() && s1 != s2);
   ui.handleKey(Key::Enter); CHECK(e.civ.name == s2);
   // Esc cancels a rename
   ui.takeSaveRequest();
   std::string kept = e.civ.name;
-  ui.tab = 3; ui.handleKey(Key::N); ui.handleChar('x'); ui.handleKey(Key::Esc);
+  ui.tab = PgSettings; ui.handleKey(Key::N); ui.handleChar('x'); ui.handleKey(Key::Esc);
   CHECK(!ui.textMode() && e.civ.name == kept && !ui.takeSaveRequest());
   // reset: needs a confirm, then a name; Esc at the name step abandons the whole reset
   int techs = e.civ.techsKnown(); uint32_t id = e.civ.id;
-  ui.tab = 3; ui.handleKey(Key::R); CHECK(ui.confirmingReset());
+  ui.tab = PgSettings; ui.handleKey(Key::R); CHECK(ui.confirmingReset());
   ui.handleKey(Key::Left); CHECK(!ui.confirmingReset() && e.civ.id == id);
   ui.handleKey(Key::R); ui.handleKey(Key::Enter); CHECK(ui.textMode() && e.civ.id == id);
   ui.handleKey(Key::Esc); CHECK(!ui.textMode() && e.civ.id == id && e.civ.techsKnown() == techs);
@@ -177,7 +183,7 @@ void test_ui_naming_and_reset_flow() {
   // dialogs draw at both sizes without trouble
   RadioInfo ri; Canvas big, small(240, 135);
   for (Canvas* cv : {&big, &small}) {
-    ui.tab = 3; ui.render(*cv, 0, 1700000000, ri);
+    ui.tab = PgSettings; ui.render(*cv, 0, 1700000000, ri);
     ui.handleKey(Key::R); ui.render(*cv, 0, 1700000000, ri); ui.handleKey(Key::Enter); ui.handleChar('a'); ui.render(*cv, 600, 1700000000, ri);
     ui.handleKey(Key::Esc);
   }
@@ -283,7 +289,15 @@ void test_benefit_codes() {
   CHECK(g.redeemCode("AAAA-BBBB-CCCC-DDDD", 1000 + 400, msg));
   CHECK(!g.redeemCode("", 3000, msg) && !g.redeemCode("not a code!", 3001, msg));
   // saves from before this feature (no extension block) still load
-  Engine h(12); auto d = h.serialize(); d.resize(d.size() - 9); auto crc = crc32(d.data(), d.size());
+  Engine h(12); auto d = h.serialize();
+  ByteWriter sw, cw; h.stats.write(sw); h.chat.write(cw);
+  const size_t tBlock = 1 + sw.buf.size() + cw.buf.size();                      // the statistics / chat block ('T' + stats + block list)
+  d.resize(d.size() - 4 - tBlock);                                              // a save with the extension block but no statistics yet
+  auto crc = crc32(d.data(), d.size());
+  for (int i = 0; i < 4; i++) d.push_back(static_cast<uint8_t>(crc >> (8 * i)));
+  Engine h1(14); CHECK(h1.deserialize(d) && h1.civ.name == h.civ.name && h1.stats.trades == 0);
+  d.resize(d.size() - 4 - 5);                                                   // and one with no extension block at all
+  crc = crc32(d.data(), d.size());
   for (int i = 0; i < 4; i++) d.push_back(static_cast<uint8_t>(crc >> (8 * i)));
   Engine h2(13); CHECK(h2.deserialize(d) && h2.civ.name == h.civ.name);
 }
@@ -379,7 +393,7 @@ void test_code_screen_and_script_scene() {
   Engine e(60); armEngine(e, seed); e.codeBook = &book; Ui ui(e);
   RadioInfo ri; Canvas big, small(240, 135);
   ui.handleKey(Key::K); CHECK(!ui.enteringCode());                       // only on screen 4
-  ui.tab = 3; ui.handleKey(Key::K); CHECK(ui.enteringCode() && ui.textMode());
+  ui.tab = PgSettings; ui.handleKey(Key::K); CHECK(ui.enteringCode() && ui.textMode());
   for (char ch : std::string("aaaa-bbbb-cccc-dddd")) ui.handleChar(ch);
   CHECK(ui.codeBuffer() == "AAAA-BBBB-CCCC-DDDD");
   ui.handleChar('!'); ui.handleChar(' '); CHECK(ui.codeBuffer().size() == 19);
@@ -438,7 +452,7 @@ void test_ui_rendering_never_crashes_and_draws() {
     a.tick(); b.tick();
     if (i % 5 == 0) { now += 20; a.poll(now); b.poll(now); for (auto& f : a.takeOutbox()) b.onPacket(f.data(), f.size(), now); for (auto& f : b.takeOutbox()) a.onPacket(f.data(), f.size(), now); }
     if (i % 100 == 0) {
-      for (int t = 0; t < 4; t++) { ui.tab = t; ui.render(cv, i, now, ri); }
+      for (int t = 0; t < kPageCount; t++) { ui.tab = t; ui.render(cv, i, now, ri); }
       ui.toast(EventKind::Danger, "A raid! Kaleth attacked and stole 40 food from your stores while you were not looking!", i);
       ui.render(cv, i, now, ri);
     }
@@ -449,7 +463,7 @@ void test_ui_rendering_never_crashes_and_draws() {
   CHECK(lit > 2000);                                                        // something real was drawn
   ui.tab = 1; for (int i = 0; i < 50; i++) ui.handleKey(Key::Down); ui.render(cv, 100000, now, ri);
   CHECK(ui.selectedPeer() == 0);                                           // one peer: selection clamps
-  RadioInfo none; ui.tab = 3; ui.render(cv, 100000, now, none);
+  RadioInfo none; ui.tab = PgSettings; ui.render(cv, 100000, now, none);
   ui.handleKey(Key::Esc); ui.render(cv, 100000, now, none);                  // quit dialog draws too
   CHECK(cv.get(40, 50) != col::bg || cv.get(60, 60) != col::bg);
 
@@ -553,6 +567,297 @@ void test_config_mirror() {
   CHECK(!parseAppConfig("mirror_port = 80\n", c, err));
 }
 
+static void writeFile(const std::string& path, const std::string& text) { FILE* f = std::fopen(path.c_str(), "w"); if (f) { std::fputs(text.c_str(), f); std::fclose(f); } }
+
+void test_battery_and_eco() {
+  Engine e(61); Ui ui(e);
+  RadioInfo ri; Canvas big, small(240, 135);
+  // unknown battery: nothing drawn, eco off
+  ui.render(big, 0, 1700000000, ri); CHECK(!ui.ecoActive());
+  std::vector<uint16_t> noBat(big.data(), big.data() + 320 * 170);
+  // battery drawn in the header
+  ri.battery = 87; ui.render(big, 0, 1700000000, ri);
+  CHECK(!std::equal(noBat.begin(), noBat.end(), big.data()) && !ui.ecoActive());
+  ri.battery = 87; ri.charging = true; ui.render(small, 0, 1700000000, ri); CHECK(!ui.ecoActive());
+  // E toggles eco only on screen 4
+  ui.handleKey(Key::E); CHECK(!ui.settings.eco);
+  ui.tab = PgSettings; ui.handleKey(Key::E); CHECK(ui.settings.eco);
+  ui.render(big, 0, 1700000000, ri); CHECK(ui.ecoActive());
+  ui.render(small, 0, 1700000000, ri); CHECK(ui.ecoActive());
+  ui.handleKey(Key::E); CHECK(!ui.settings.eco);
+  ui.render(big, 0, 1700000000, ri); CHECK(!ui.ecoActive());
+  // automatic eco at 15% or less, but not while charging
+  ri.charging = false; ri.battery = 15; ui.render(big, 0, 1700000000, ri); CHECK(ui.ecoActive());
+  ri.battery = 16; ui.render(big, 0, 1700000000, ri); CHECK(!ui.ecoActive());
+  ri.battery = 5; ri.charging = true; ui.render(big, 0, 1700000000, ri); CHECK(!ui.ecoActive());
+  ri.charging = false; ui.tab = 0; ui.render(big, 777, 1700000000, ri); ui.tab = PgSettings; ui.render(small, 777, 1700000000, ri);
+  // eco steps the scene in one-second jumps: two times inside the same second draw the same picture
+  Engine e2(62); Ui u2(e2); RadioInfo r2; r2.battery = 80; u2.settings.eco = true;
+  u2.render(big, 5000, 1700000000, r2); std::vector<uint16_t> a(big.data(), big.data() + 320 * 170);
+  u2.render(big, 5100, 1700000000, r2); CHECK(std::equal(a.begin(), a.end(), big.data()));
+  CHECK(Keyboard::mapKey(KEY_E) == Key::E && Mirror::keyFromByte('e') == Key::E);
+}
+
+void test_battery_and_backlight_files() {
+  char tmpl[] = "/tmp/civbatXXXXXX"; std::string root = mkdtemp(tmpl);
+  CHECK(readBattery(root).percent == -1);                                  // empty: not reported
+  mkdir((root + "/AC").c_str(), 0755); writeFile(root + "/AC/type", "Mains\n");
+  CHECK(readBattery(root).percent == -1);                                  // a charger is not a battery
+  mkdir((root + "/bq27220-0").c_str(), 0755);
+  writeFile(root + "/bq27220-0/type", "Battery\n"); writeFile(root + "/bq27220-0/capacity", "63\n"); writeFile(root + "/bq27220-0/status", "Discharging\n");
+  BatteryReading b = readBattery(root); CHECK(b.percent == 63 && !b.charging);
+  writeFile(root + "/bq27220-0/status", "Charging\n"); CHECK(readBattery(root).charging);
+  writeFile(root + "/bq27220-0/status", "Full\n"); CHECK(readBattery(root).charging);
+  writeFile(root + "/bq27220-0/capacity", "garbage\n"); CHECK(readBattery(root).percent == -1);
+  writeFile(root + "/bq27220-0/capacity", "250\n"); CHECK(readBattery(root).percent == -1);
+  CHECK(readBattery("/nonexistent-dir-xyz").percent == -1);
+  // backlight: dims to a quarter and restores
+  std::string bl = root + "/bl"; mkdir(bl.c_str(), 0755); mkdir((bl + "/lcd").c_str(), 0755);
+  writeFile(bl + "/lcd/max_brightness", "100\n"); writeFile(bl + "/lcd/brightness", "80\n");
+  auto cur = [&]() { FILE* f = std::fopen((bl + "/lcd/brightness").c_str(), "r"); long v = -1; if (f) { if (std::fscanf(f, "%ld", &v) != 1) v = -1; std::fclose(f); } return v; };
+  { Backlight l(bl); CHECK(l.available()); l.setEco(true); CHECK(cur() == 25); l.setEco(true); CHECK(cur() == 25); l.setEco(false); CHECK(cur() == 80);
+    l.setEco(true); CHECK(cur() == 25); }                                  // destructor restores
+  CHECK(cur() == 80);
+  writeFile(bl + "/lcd/brightness", "10\n"); { Backlight l(bl); l.setEco(true); CHECK(cur() == 10); }   // already dim: untouched
+  Backlight none("/nonexistent-dir-xyz"); CHECK(!none.available()); none.setEco(true); none.setEco(false);
+  std::string cmd = "rm -rf " + root; if (std::system(cmd.c_str()) != 0) {}
+}
+
+// ---- LEDs, settings file, new pages
+static bool differs(const Canvas& a, const std::vector<uint16_t>& b) { return !std::equal(b.begin(), b.end(), a.data()); }
+static std::vector<uint16_t> snap(const Canvas& c) { return std::vector<uint16_t>(c.data(), c.data() + c.w() * c.h()); }
+
+void test_led_patterns_and_player() {
+  CHECK(ledPatternFor(EventKind::Info).blinks == 0);                       // log-only events never blink
+  EventKind ks[] = {EventKind::Milestone, EventKind::Discovery, EventKind::Alliance, EventKind::Danger, EventKind::Message};
+  for (EventKind k : ks) { LedPattern p = ledPatternFor(k); CHECK(p.blinks >= 1 && p.onMs > 0 && (p.color.r | p.color.g | p.color.b) != 0); }
+  CHECK(ledPatternFor(EventKind::Danger).color.r == 255 && ledPatternFor(EventKind::Danger).color.g == 0);   // danger is red
+  LedPlayer lp;
+  CHECK(!lp.update(0).on && !lp.busy());
+  lp.trigger(EventKind::Info, 0); CHECK(!lp.busy());
+  lp.trigger(EventKind::Danger, 1000);                                       // 4 blinks, 120 on / 120 off
+  CHECK(lp.update(1000).on && lp.update(1119).on && !lp.update(1120).on && !lp.update(1239).on && lp.update(1240).on);
+  CHECK(lp.update(1000 + 3 * 240 + 10).on && !lp.update(1000 + 4 * 240).on && !lp.busy());   // done after the last blink
+  lp.trigger(EventKind::Milestone, 5000);
+  lp.trigger(EventKind::Message, 5010); CHECK(lp.update(5010).color.r == 255 && lp.update(5010).color.g == 170);   // a weaker alert does not interrupt
+  lp.trigger(EventKind::Danger, 5020); CHECK(lp.update(5020).color.r == 255 && lp.update(5020).color.g == 0);       // a stronger one does
+  lp.stop(); CHECK(!lp.update(5021).on);
+}
+
+void test_led_output_files() {
+  char tmpl[] = "/tmp/civledXXXXXX"; std::string root = mkdtemp(tmpl);
+  auto mk = [&](const std::string& n, const std::string& max) { std::string d = root + "/" + n; mkdir(d.c_str(), 0755); writeFile(d + "/max_brightness", max + "\n"); writeFile(d + "/brightness", "0\n"); };
+  auto val = [&](const std::string& n) { FILE* f = std::fopen((root + "/" + n + "/brightness").c_str(), "r"); long v = -1; if (f) { if (std::fscanf(f, "%ld", &v) != 1) v = -1; std::fclose(f); } return v; };
+  { LedOut none("", root + "/nope"); CHECK(!none.available()); none.set({true, {255, 0, 0}}); none.off(); }
+  // the CardputerZero's real LED list: power rails and pin functions are never touched, even when named
+  for (const char* n : {"default-on", "ext_5v_out", "ext_usb_gpio_fun", "grove_5v_out", "grove_fun", "mmc0"}) mk(n, "1");
+  { LedOut l("", root); CHECK(!l.available()); }
+  { LedOut l("ext_5v_out", root); CHECK(!l.available()); } { LedOut l("grove_5v_out", root); CHECK(!l.available()); }
+  mk("ACT", "1"); writeFile(root + "/ACT/trigger", "none rfkill-any [mmc0] timer\n");                 // an LED with a hardware trigger
+  { LedOut l("", root); CHECK(l.available()); l.set({true, {255, 0, 0}}); CHECK(val("ACT") == 1); }          // ACT (the Zero's red LED) is used by default
+  writeFile(root + "/ACT/trigger", "none rfkill-any [mmc0] timer\n");                                    // (a real sysfs file shows the active trigger in brackets)
+  { LedOut l("ACT", root); CHECK(l.available()); l.set({true, {255, 0, 0}}); CHECK(val("ACT") == 1);
+    FILE* f = std::fopen((root + "/ACT/trigger").c_str(), "r"); char b[64] = {0}; if (f) { if (!std::fgets(b, sizeof b, f)) b[0] = 0; std::fclose(f); } CHECK(std::string(b).find("none") == 0); }   // trigger taken over
+  { FILE* f = std::fopen((root + "/ACT/trigger").c_str(), "r"); char b[64] = {0}; if (f) { if (!std::fgets(b, sizeof b, f)) b[0] = 0; std::fclose(f); } CHECK(std::string(b).find("mmc0") == 0); }   // and given back
+  { std::string cmd = "rm -rf " + root + "/ACT"; if (std::system(cmd.c_str()) != 0) {} }
+  mk("charging-led", "1"); mk("heartbeat", "1");            // system indicators: never touched
+  { LedOut l("", root); CHECK(!l.available()); }
+  mk("status", "100");                                                       // one ordinary LED
+  { LedOut l("", root); CHECK(l.available());
+    l.set({true, {0, 120, 255}}); CHECK(val("status") == 100 && val("mmc0") == 0 && val("charging-led") == 0);
+    l.set({false, {}}); CHECK(val("status") == 0); l.set({true, {255, 0, 0}}); CHECK(val("status") == 100); }
+  CHECK(val("status") == 0);                                                 // destructor switches it off
+  mk("red:status", "255"); mk("green:status", "255"); mk("blue:status", "255"); // an RGB LED is used per channel
+  { LedOut l("", root); CHECK(l.available());
+    l.set({true, {255, 0, 0}}); CHECK(val("red:status") == 255 && val("green:status") == 0 && val("blue:status") == 0 && val("status") == 0);
+    l.set({true, {0, 255, 80}}); CHECK(val("red:status") == 0 && val("green:status") == 255 && val("blue:status") == 80);
+    l.off(); CHECK(val("green:status") == 0 && val("blue:status") == 0); }
+  { LedOut l("status", root); CHECK(l.available()); l.set({true, {1, 2, 3}}); CHECK(val("status") == 100 && val("red:status") == 0); }   // explicit name
+  { LedOut l("off", root); CHECK(!l.available()); }
+  { LedOut l("missing", root); CHECK(!l.available()); }
+  std::string cmd = "rm -rf " + root; if (std::system(cmd.c_str()) != 0) {}
+}
+
+void test_settings_file_and_page() {
+  UiSettings a; a.sound = false; a.volume = 3; a.eco = true; a.led = false; a.saveNotice = false;
+  UiSettings b; settingsFromText(settingsToText(a), b);
+  CHECK(!b.sound && b.volume == 3 && b.eco && !b.led && !b.saveNotice);
+  UiSettings d; settingsFromText("volume=9\nsound=x\nled=\nnonsense\n=5\nsavenotice=0\r\neco=1\nvolume=99999\n", d);
+  CHECK(d.volume == 3 && d.sound && d.led && !d.saveNotice && d.eco);        // junk is ignored; volume 9 clamps to 3 and the over-long 99999 is skipped
+  UiSettings e2; settingsFromText("volume=9\n", e2); CHECK(e2.volume == 3);
+  // the page: Enter changes the selected row; F/X move
+  Engine e(31); Ui ui(e); RadioInfo ri; Canvas big, small(240, 135);
+  ui.tab = PgSettings; ui.render(big, 0, 1700000000, ri);
+  CHECK(ui.settings.sound); ui.handleKey(Key::Enter); CHECK(!ui.settings.sound && ui.takeSettingsChanged());
+  ui.handleKey(Key::Enter); CHECK(ui.settings.sound);
+  ui.handleKey(Key::Down); ui.handleKey(Key::Down); CHECK(ui.settingsSelection() == 2);          // Eco
+  ui.handleKey(Key::Enter); CHECK(ui.settings.eco); ui.render(big, 0, 1700000000, ri); CHECK(ui.ecoActive());
+  ui.handleKey(Key::Down); ui.handleKey(Key::Enter); CHECK(!ui.settings.led);                     // LED alerts
+  ui.handleKey(Key::Down); ui.handleKey(Key::Enter); CHECK(!ui.settings.saveNotice);              // Save notice
+  ui.handleKey(Key::Down); ui.render(big, 0, 1700000000, ri); ui.handleKey(Key::Enter); CHECK(ui.textMode());   // Rename people
+  ui.handleKey(Key::Esc); CHECK(!ui.textMode());
+  ui.handleKey(Key::Down); ui.handleKey(Key::Enter); CHECK(ui.enteringCode()); ui.handleKey(Key::Esc); CHECK(!ui.enteringCode());
+  ui.handleKey(Key::Down); ui.handleKey(Key::Enter); CHECK(ui.confirmingReset()); ui.handleKey(Key::Tab); CHECK(!ui.confirmingReset());   // any other key cancels
+  ui.handleKey(Key::Down);                                                                           // Blocked senders
+  e.chat.block(11); e.chat.block(12); ui.render(small, 0, 1700000000, ri);
+  ui.handleKey(Key::Enter); CHECK(e.chat.blocked.empty() && ui.takeSaveRequest());
+  for (int i = 0; i < 60; i++) ui.handleKey(Key::Down);                                               // scrolls, stays valid
+  ui.render(small, 0, 1700000000, ri); ui.render(big, 0, 1700000000, ri);
+  CHECK(ui.settingsSelection() >= 9);
+  ui.handleKey(Key::Enter);                                                                          // info rows do nothing
+  for (int i = 0; i < 60; i++) ui.handleKey(Key::Up);
+  CHECK(ui.settingsSelection() == 0);
+  // the old shortcut keys still work here
+  ui.handleKey(Key::N); CHECK(ui.textMode()); ui.handleKey(Key::Esc);
+  ui.handleKey(Key::E); CHECK(!ui.settings.eco);
+  // the LED row says when no LED was found
+  RadioInfo withLed; withLed.ledFound = true;
+  ui.settings.led = true; ui.render(big, 0, 1700000000, ri); auto s1 = snap(big); ui.render(big, 0, 1700000000, withLed); CHECK(differs(big, s1));
+}
+
+void test_chat_page() {
+  Engine e(41), f(42); Ui ui(e); RadioInfo ri; Canvas big, small(240, 135);
+  ui.tab = PgChat; ui.render(big, 0, 1700000000, ri); ui.render(small, 0, 1700000000, ri);          // empty page
+  ui.handleKey(Key::Enter); CHECK(ui.composingChat() && ui.textMode());
+  for (char ch : std::string("  hello   radio ")) ui.handleChar(ch);
+  CHECK(ui.chatBuffer() == "hello radio ");                                                         // spaces collapse as you type
+  for (int i = 0; i < 60; i++) ui.handleChar('x');
+  CHECK(ui.chatBuffer().size() == Chat::kMaxText);
+  ui.handleChar('\x01'); ui.handleChar('\n'); CHECK(ui.chatBuffer().size() == Chat::kMaxText);   // control characters are ignored
+  ui.render(big, 500, 1700000000, ri); ui.render(small, 500, 1700000000, ri);
+  ui.handleKey(Key::Backspace); CHECK(ui.chatBuffer().size() == Chat::kMaxText - 1);
+  ui.handleKey(Key::Esc); CHECK(!ui.composingChat() && e.chat.msgs.empty());
+  ui.handleKey(Key::Enter); for (char ch : std::string("Hi there!")) ui.handleChar(ch);
+  ui.render(big, 0, 1700000000, ri);
+  ui.handleKey(Key::Enter); CHECK(!ui.composingChat() && e.chat.msgs.size() == 1 && e.chat.msgs[0].text == "Hi there!");
+  ui.render(big, 0, 1700000001, ri);                                                                // nowS_ updates on render
+  ui.handleKey(Key::Enter); for (char ch : std::string("again")) ui.handleChar(ch);
+  ui.handleKey(Key::Enter); CHECK(ui.composingChat() && e.chat.msgs.size() == 1);                   // too fast: stays open with a hint
+  ui.render(big, 600, 1700000001, ri); ui.handleKey(Key::Esc);
+  ui.handleKey(Key::Enter); ui.handleKey(Key::Enter); CHECK(!ui.composingChat());                   // empty + Enter just closes
+  // incoming messages: unread marker on the tab bar, cleared when the page is open
+  auto rx = [&](uint32_t src, uint16_t id, const std::string& t, uint32_t now) {
+    ByteWriter w; w.u16(id); w.u8(static_cast<uint8_t>(t.size())); for (char ch : t) w.u8(static_cast<uint8_t>(ch));
+    auto fr = encodeFrame(PKT_CHAT, src, 0, w.buf); e.onPacket(fr.data(), fr.size(), now); };
+  ui.tab = PgCiv; ui.render(big, 0, 1700000100, ri); auto before = snap(big);
+  rx(900, 1, "ahoy from far away, long enough to wrap!", 1700000100);
+  CHECK(e.chat.unread == 1); ui.render(big, 0, 1700000100, ri); CHECK(differs(big, before));
+  ui.tab = PgChat; ui.render(big, 0, 1700000100, ri); CHECK(e.chat.unread == 0);
+  for (uint32_t i = 0; i < 12; i++) rx(901 + i, 1, "msg " + std::to_string(i) + " lorem ipsum dolor sit amet", 1700000200 + i * 10);
+  ui.render(big, 0, 1700000400, ri); ui.render(small, 0, 1700000400, ri);
+  for (int i = 0; i < 30; i++) { ui.handleKey(Key::Up); ui.render(small, 0, 1700000400, ri); ui.render(big, 0, 1700000400, ri); }   // select the oldest
+  for (int i = 0; i < 30; i++) { ui.handleKey(Key::Down); ui.render(small, 0, 1700000400, ri); }
+  // blocking the selected sender removes their messages
+  size_t n0 = e.chat.msgs.size(); ui.handleKey(Key::B); CHECK(e.chat.blocked.size() == 1 && e.chat.msgs.size() == n0 - 1);
+  ui.handleKey(Key::Up); ui.handleKey(Key::Up);
+  ui.handleKey(Key::B); CHECK(e.chat.blocked.size() == 2);
+  // your own messages cannot be blocked, and B does nothing off the chat page
+  e.chat.post("mine", 1700001000); ui.render(big, 0, 1700001000, ri); ui.handleKey(Key::Down);
+  for (int i = 0; i < 30; i++) ui.handleKey(Key::Down);
+  size_t bl = e.chat.blocked.size(); ui.handleKey(Key::B); CHECK(e.chat.blocked.size() == bl);
+  ui.tab = PgCiv; ui.handleKey(Key::B); CHECK(e.chat.blocked.size() == bl);
+  // the tab bar fits at both sizes with the unread star and peer count
+  rx(990, 1, "one more", 1700002000);
+  for (int t = 0; t < kPageCount; t++) { ui.tab = t; ui.render(big, 0, 1700002000, ri); ui.render(small, 0, 1700002000, ri); }
+  CHECK(small.get(0, 135 - 14) != col::bg);
+  (void)f;
+}
+
+void test_stats_page_and_autosave_notice() {
+  Engine e(51); Ui ui(e); RadioInfo ri; Canvas big, small(240, 135);
+  e.stats.trades = 12; e.stats.raidsWon = 3; e.stats.lootTaken = 4000; e.stats.msgsSent = 7; e.stats.msgsRecv = 9;
+  ui.tab = PgStats; ui.render(big, 0, 1700000000, ri); auto s1 = snap(big);
+  e.stats.trades = 13; ui.render(big, 0, 1700000000, ri); CHECK(differs(big, s1));                  // the numbers are really drawn
+  ui.render(small, 0, 1700000000, ri);
+  int lit = 0; for (int i = 0; i < 240 * 135; i++) if (small.data()[i] != col::bg) lit++; CHECK(lit > 800);
+  e.stats.civsMet = 4000000000u; e.stats.peakPop = 4000000000u; ui.render(small, 0, 1700000000, ri); ui.render(big, 0, 1700000000, ri);   // huge values stay on screen
+  // autosave notice
+  ui.tab = PgStats; ui.render(big, 100, 1700000000, ri); auto base = snap(big);               // a static page, so only the banner can change
+  ui.notifySaved(true, 100); ui.render(big, 100, 1700000000, ri); CHECK(differs(big, base));       // "Game saved" banner
+  ui.render(big, 100 + 1600, 1700000000, ri); CHECK(!differs(big, base));                            // gone after 1.5 s
+  ui.settings.saveNotice = false;
+  { Ui u2(e); u2.settings.saveNotice = false; Canvas c; u2.render(c, 5000, 1700000000, ri); auto b2 = snap(c); u2.notifySaved(true, 5000); u2.render(c, 5000, 1700000000, ri); CHECK(!differs(c, b2));
+    u2.notifySaved(false, 5000); u2.render(c, 5000, 1700000000, ri); CHECK(differs(c, b2)); }       // a failed save is always shown
+  // keys
+  CHECK(Keyboard::mapKey(KEY_B) == Key::B && Keyboard::mapKey(KEY_5) == Key::N5 && Keyboard::mapKey(KEY_6) == Key::N6);
+  CHECK(Mirror::keyFromByte('b') == Key::B && Mirror::keyFromByte('5') == Key::N5 && Mirror::keyFromByte('6') == Key::N6);
+  Ui u3(e); u3.handleKey(Key::N5); CHECK(u3.tab == PgStats); u3.handleKey(Key::N3); CHECK(u3.tab == PgChat); u3.handleKey(Key::N6); CHECK(u3.tab == PgSettings); u3.handleKey(Key::N1); CHECK(u3.tab == PgCiv);
+}
+
+
+// ---- store update check
+static void writeScript(const std::string& path, const std::string& body) {
+  FILE* f = std::fopen(path.c_str(), "w"); std::fputs(body.c_str(), f); std::fclose(f); chmod(path.c_str(), 0755);
+}
+static UpdateCheck::State runCheck(UpdateCheck& u, const std::string& url) {
+  if (!u.start(url, "civ-zero", 0)) return u.state();
+  for (uint32_t t = 0; t < 5000 && u.state() == UpdateCheck::State::Checking; t += 10) { u.poll(t); usleep(10000); }
+  return u.state();
+}
+void test_update_check() {
+  CHECK(compareVersions("1.0.1", "1.0.0") > 0);
+  CHECK(compareVersions("1.0.0", "1.0.0") == 0);
+  CHECK(compareVersions("1.0", "1.0.0") == 0);
+  CHECK(compareVersions("0.9.9", "1.0.0") < 0);
+  CHECK(compareVersions("1.10.0", "1.9.0") > 0);              // numbers, not text
+  CHECK(compareVersions("v2.0.0", "1.99.99") > 0);
+  CHECK(compareVersions("1.0.1-2", "1.0.1") == 0);            // package revision ignored
+  CHECK(compareVersions("junk", "0") == 0);
+  CHECK(compareVersions("", "1") < 0);
+
+  std::string idx = "Package: other\nVersion: 9.9.9\n\nPackage: civ-zero\nVersion: 1.0.0\nArchitecture: arm64\n\n"
+                    "Package: civ-zero\r\nVersion: 1.0.2\r\n\nPackage: civ-zero-extra\nVersion: 7.0.0\n";
+  std::string v;
+  CHECK(latestFromIndex(idx, "civ-zero", v) && v == "1.0.2");  // highest of several, exact name only
+  CHECK(!latestFromIndex(idx, "nothing", v));
+  CHECK(!latestFromIndex("", "civ-zero", v));
+  CHECK(!latestFromIndex("Package: civ-zero\n", "civ-zero", v));   // no version
+
+  CHECK(validUpdateUrl("https://example.org/packages/Packages"));
+  CHECK(!validUpdateUrl("http://example.org/Packages"));
+  CHECK(!validUpdateUrl("https://example.org/a b"));
+  CHECK(!validUpdateUrl("https://example.org/'; rm -rf /"));
+  CHECK(!validUpdateUrl("file:///etc/passwd"));
+  CHECK(!validUpdateUrl(""));
+
+  const std::string dir = "/tmp/cz_upd_test"; mkdir(dir.c_str(), 0755);
+  writeScript(dir + "/ok.sh", "#!/bin/sh\nprintf 'Package: civ-zero\\nVersion: 1.2.0\\n\\n'\n");
+  writeScript(dir + "/fail.sh", "#!/bin/sh\nexit 6\n");
+  writeScript(dir + "/empty.sh", "#!/bin/sh\nprintf 'Package: x\\nVersion: 1\\n'\n");
+  writeScript(dir + "/huge.sh", "#!/bin/sh\nyes 'Package: x' | head -c 9000000\n");
+  writeScript(dir + "/hang.sh", "#!/bin/sh\nsleep 30\n");
+  const std::string url = "https://example.org/Packages";
+  { UpdateCheck u(dir + "/ok.sh");   CHECK(runCheck(u, url) == UpdateCheck::State::Done && u.latest() == "1.2.0"); u.abort(); CHECK(u.state() == UpdateCheck::State::Idle); }
+  { UpdateCheck u(dir + "/fail.sh"); CHECK(runCheck(u, url) == UpdateCheck::State::Failed && u.error() == "no connection"); }
+  { UpdateCheck u(dir + "/empty.sh"); CHECK(runCheck(u, url) == UpdateCheck::State::Failed && u.error() == "app not in the store list"); }
+  { UpdateCheck u(dir + "/huge.sh"); CHECK(runCheck(u, url) == UpdateCheck::State::Failed); }
+  { UpdateCheck u(dir + "/missing-curl"); CHECK(runCheck(u, url) == UpdateCheck::State::Failed && u.error() == "curl is not installed"); }
+  { UpdateCheck u(dir + "/ok.sh"); CHECK(!u.start("http://bad", "civ-zero", 0)); CHECK(u.state() == UpdateCheck::State::Idle); }
+  { UpdateCheck u(dir + "/hang.sh"); CHECK(u.start(url, "civ-zero", 1000)); CHECK(!u.start(url, "civ-zero", 1000));   // busy
+    CHECK(u.poll(1000 + kUpdateTimeoutMs + 1) == UpdateCheck::State::Failed && u.error() == "timed out"); }
+  { UpdateCheck u(dir + "/hang.sh"); u.start(url, "civ-zero", 0); u.abort(); CHECK(u.state() == UpdateCheck::State::Idle); }   // abort kills the child
+
+  // settings rows and key
+  UiSettings s; CHECK(s.checkUpdates);
+  UiSettings s2; s2.checkUpdates = false; UiSettings s3; settingsFromText(settingsToText(s2), s3); CHECK(!s3.checkUpdates);
+  Engine e(31); Ui ui(e);
+  ui.tab = PgSettings;
+  Canvas c; RadioInfo ri;
+  ui.render(c, 0, 1700000000, ri);
+  CHECK(!ui.takeUpdateRequest());
+  ui.updatesSupported = true;                                  // rows only appear when the platform can check
+  ui.render(c, 0, 1700000000, ri);
+  for (int i = 0; i < 5; i++) ui.handleKey(Key::Down);         // row 5 = "Check on start"
+  CHECK(ui.settingsSelection() == 5 && ui.settings.checkUpdates);
+  ui.handleKey(Key::Enter); CHECK(!ui.settings.checkUpdates && ui.takeSettingsChanged());
+  ui.handleKey(Key::Down); ui.handleKey(Key::Enter);           // row 6 = "Check for updates"
+  CHECK(ui.takeUpdateRequest() && ui.update.state == StoreUpdate::Checking);
+  ui.handleKey(Key::Enter); CHECK(!ui.takeUpdateRequest());    // no second request while checking
+  ui.update.state = StoreUpdate::Available; ui.update.latest = "1.0.1";
+  ui.render(c, 0, 1700000000, ri);                             // draws without crashing
+  ui.update.state = StoreUpdate::Failed; ui.update.error = "no connection"; ui.render(c, 0, 1700000000, ri);
+}
+
 int main() {
   test_pre_singularity_joins_collective();
   test_code_helpers_and_sealing();
@@ -573,6 +878,14 @@ int main() {
   RUN(test_toast_expires_and_queue_limit);
   RUN(test_mirror_streams_frames_and_takes_keys);
   RUN(test_config_mirror);
+  RUN(test_battery_and_eco);
+  RUN(test_battery_and_backlight_files);
+  RUN(test_led_patterns_and_player);
+  RUN(test_led_output_files);
+  RUN(test_settings_file_and_page);
+  RUN(test_chat_page);
+  RUN(test_stats_page_and_autosave_notice);
+  RUN(test_update_check);
   std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

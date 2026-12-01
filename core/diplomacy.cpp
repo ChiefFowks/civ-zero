@@ -1,4 +1,5 @@
 #include "diplomacy.h"
+#include "chat.h"
 #include <algorithm>
 #include <cmath>
 
@@ -66,6 +67,7 @@ void Diplomacy::makeAlly(Peer& p) {
   p.allied = true;
   p.pendAlly = false;
   p.relation = relClamp(std::max<int>(p.relation, 50));
+  if (stats) stats->alliances++;
   log_.emitf(EventKind::Alliance, "Alliance formed with %s!", p.name.c_str());
 }
 
@@ -116,6 +118,7 @@ void Diplomacy::onPacket(const uint8_t* d, size_t n, uint32_t nowS) {
   if (f.dst != 0 && f.dst != civ_.id) return;
   switch (f.type) {
     case PKT_BEACON: onBeacon(f, nowS); break;
+    case PKT_CHAT: if (chat) chat->onPacket(f, nowS); break;
     case PKT_ATTEST_CHALLENGE: case PKT_ATTEST_RESP: if (att) att->onPacket(f, nowS); break;
     case PKT_TRADE_OFFER: onTradeOffer(f, nowS); break;
     case PKT_TRADE_ACCEPT: onTradeAnswer(f, nowS, true); break;
@@ -170,6 +173,7 @@ void Diplomacy::onBeacon(const Frame& f, uint32_t nowS) {
     if (days > 0 && p->relation > 0) p->relation = relClamp(std::max(0, p->relation - days));  // memories fade
     if (since(nowS, p->lastEncounterS) >= t.encounterGapS) {
       p->encounters++;
+      if (stats) stats->meetings++;
       p->relation = relClamp(p->relation + 8);
       p->lastEncounterS = nowS;
       log_.emitf(EventKind::Info, "Met %s again (%d meetings)", name.c_str(), p->encounters);
@@ -178,6 +182,7 @@ void Diplomacy::onBeacon(const Frame& f, uint32_t nowS) {
   p->name = name; p->era = era; p->pop = pop; p->atk = atk; p->def = def; p->techMask = mask;
   p->lastHeardS = nowS;
   if (att && flags) att->onBeaconFlags(f.src, flags, nowS);
+  if (isNew && stats) stats->civsMet++;
   if (isNew)
     log_.emitf(EventKind::Discovery, "New civilization: %s! %s, pop %u, %d/%d techs, ATK %u DEF %u",
                name.c_str(), eraName(era), pop, techCount(mask), TECH_COUNT, atk, def);
@@ -242,6 +247,7 @@ void Diplomacy::onTradeOffer(const Frame& f, uint32_t nowS) {
   p->lastOfferAccepted = true;
   p->lastTradeS = nowS;
   p->relation = relClamp(p->relation + 5);
+  if (stats) stats->trades++;
   log_.emitf(EventKind::Info, "Traded with %s: +%u %s, -%u %s", p->name.c_str(), gi, resName(give), wi, resName(want));
   send(PKT_TRADE_ACCEPT, p->id, ans.buf);
 }
@@ -255,6 +261,7 @@ void Diplomacy::onTradeAnswer(const Frame& f, uint32_t nowS, bool accepted) {
     civ_.res[p->pendWant] += p->pendWantAmt;
     p->lastTradeS = nowS;
     p->relation = relClamp(p->relation + 5);
+    if (stats) stats->trades++;
     log_.emitf(EventKind::Info, "Traded with %s: +%u %s, -%u %s", p->name.c_str(), p->pendWantAmt, resName(p->pendWant),
                p->pendGiveAmt, resName(p->pendGive));
   } else {
@@ -334,11 +341,13 @@ void Diplomacy::onRaid(const Frame& f, uint32_t nowS) {
     for (int i = 0; i < 4; i++) { loot[i] = u16c(std::floor(amt[i] * scale)); civ_.res[i] -= loot[i]; }
     civ_.popf = std::max(B::MIN_POP, civ_.popf - civ_.popf * rng_.range(0.03f, 0.08f));
     attackerLoss = u16c(std::ceil(sol * 0.02f));
+    if (stats) { stats->plundered++; stats->lootLost += loot[0] + loot[1] + loot[2] + loot[3]; }
     log_.emitf(EventKind::Danger, "Raiders from %s plundered us! -%u food -%u wood -%u stone -%u metal",
                p->name.c_str(), loot[0], loot[1], loot[2], loot[3]);
   } else {
     civ_.popf = std::max(B::MIN_POP, civ_.popf * 0.99f);
     attackerLoss = u16c(std::ceil(sol * 0.15f));
+    if (stats) stats->defended++;
     log_.emitf(EventKind::Danger, "We repelled a raid from %s!", p->name.c_str());
   }
   reply(win ? 2 : 1, loot, attackerLoss);
@@ -357,9 +366,11 @@ void Diplomacy::onRaidResult(const Frame& f, uint32_t) {
   civ_.popf = std::max(B::MIN_POP, civ_.popf - losses);
   if (status == 2) {
     for (int i = 0; i < 4; i++) civ_.res[i] += loot[i];
+    if (stats) { stats->raidsWon++; stats->lootTaken += loot[0] + loot[1] + loot[2] + loot[3]; }
     log_.emitf(EventKind::Milestone, "Raid on %s succeeded! +%u food +%u wood +%u stone +%u metal",
                p->name.c_str(), loot[0], loot[1], loot[2], loot[3]);
   } else if (status == 1) {
+    if (stats) stats->raidsLost++;
     log_.emitf(EventKind::Danger, "Raid on %s was repelled! Lost %u warriors", p->name.c_str(), losses);
   } else {
     log_.emitf(EventKind::Info, "%s turned your raiders away", p->name.c_str());
