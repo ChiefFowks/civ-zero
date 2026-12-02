@@ -83,6 +83,7 @@ class Ui {
   // True while Eco mode is in effect (switched on, or battery low and not charging). Valid after render().
   // Platforms use it to slow the frame rate and dim the backlight.
   bool ecoActive() const { return ecoOn_; }
+  bool inputBusy() const { return mode_ != Mode::Normal || confirmQuit_; }   // naming / code / chat / confirm screen open
   bool confirmingQuit() const { return confirmQuit_; }
   int selectedPeer() const { return peerSel_; }
   int logScroll() const { return logScroll_; }

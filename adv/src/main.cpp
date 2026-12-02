@@ -7,6 +7,7 @@
 #include <M5Cardputer.h>
 #include <time.h>
 #include <memory>
+#include "../../app/idleblank.h"
 #include "../../app/led.h"
 #include "../../app/tones.h"
 #include "../../app/ui.h"
@@ -139,6 +140,8 @@ static std::string g_note;
 static int g_battery = -1; static bool g_charging = false;
 static uint32_t g_lastBattery = 0;
 static bool g_ecoPrev = false;
+static IdleBlank g_blank;
+static bool g_darkShown = false;
 static LedPlayer g_led;
 static LedPlayer::State g_ledShown;
 static uint8_t g_origBrightness = 0;
@@ -219,6 +222,8 @@ void loop() {
   std::vector<KeyEvent> keys;
   collectKeys(keys, g_ui->textMode());
   bool quit = false;
+  const bool dark = g_blank.update(g_ui->ecoActive(), g_ui->inputBusy(), !keys.empty(), now);   // Eco: screen sleeps after 30 s idle
+  if (g_blank.woke()) keys.clear();                          // the key that wakes the screen is ignored
   for (const KeyEvent& ev : keys) {
     if (g_ui->textMode() && ev.ch) g_ui->handleChar(ev.ch);
     else if (g_ui->handleKey(ev.key) == UiAction::Quit) quit = true;
@@ -254,7 +259,12 @@ void loop() {
     M5Cardputer.Display.setBrightness(eco ? static_cast<uint8_t>(g_origBrightness / 4 > 8 ? g_origBrightness / 4 : 8) : g_origBrightness);
     g_lastDraw = 0;
   }
-  if (!keys.empty() || now - g_lastDraw >= (eco ? 1000u : 100u)) {
+  if (dark != g_darkShown) {
+    g_darkShown = dark;
+    M5Cardputer.Display.setBrightness(dark ? 0 : (eco ? static_cast<uint8_t>(g_origBrightness / 4 > 8 ? g_origBrightness / 4 : 8) : g_origBrightness));
+    g_lastDraw = 0;
+  }
+  if (!dark && (!keys.empty() || now - g_lastDraw >= (eco ? 1000u : 100u))) {
     g_lastDraw = now;
     RadioInfo ri;
     ri.status = g_mgr->status(); ri.lora = g_mgr->active(RadioKind::Lora); ri.ble = g_mgr->active(RadioKind::Ble);
@@ -270,5 +280,5 @@ void loop() {
   }
 
   if (now - g_lastSave >= 60000 && g_fsOk) { bool ok = g_eng->saveFile(kSavePath); writeU32(kClockPath, wall); g_lastSave = now; g_ui->notifySaved(ok, now); g_lastDraw = 0; }
-  delay(g_ecoPrev ? 80 : 10);
+  delay(dark ? 150 : g_ecoPrev ? 80 : 10);
 }

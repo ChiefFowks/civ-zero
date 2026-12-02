@@ -146,28 +146,26 @@ Backlight::Backlight(std::string root) {
   closedir(d);
 }
 
-void Backlight::setEco(bool on) {
+void Backlight::setEco(bool on) { ecoWanted_ = on; apply(); }
+void Backlight::setBlank(bool on) { blanked_ = on; apply(); }
+void Backlight::restore() { ecoWanted_ = blanked_ = false; apply(); }
+
+void Backlight::apply() {
   if (path_.empty()) return;
-  if (on && !dimmed_) {
+  auto put = [&](long v) { std::ofstream f(path_); if (!f) return false; f << v << "\n"; return true; };
+  if (!blanked_ && !ecoWanted_) {                                 // normal: give the player's level back
+    if (changed_ && orig_ >= 0) put(orig_);
+    changed_ = false;
+    return;
+  }
+  if (!changed_) {                                                // remember the player's level once, before the first change
     std::string cur;
     if (!readText(path_, cur)) return;
     orig_ = std::strtol(cur.c_str(), nullptr, 10);
-    long target = std::max(1L, max_ / 4);
-    if (orig_ <= target) return;                                  // already dim: leave it
-    std::ofstream f(path_);
-    if (!f) return;
-    f << target << "\n";
-    dimmed_ = true;
-  } else if (!on) {
-    restore();
   }
-}
-
-void Backlight::restore() {
-  if (!dimmed_ || path_.empty() || orig_ < 0) { dimmed_ = false; return; }
-  std::ofstream f(path_);
-  if (f) f << orig_ << "\n";
-  dimmed_ = false;
+  const long target = blanked_ ? 0 : std::min(orig_, std::max(1L, max_ / 4));   // Eco never brightens a screen that is already dim
+  if (!changed_ && target == orig_) return;
+  if (put(target)) changed_ = true;
 }
 
 uint32_t monotonicMs() {

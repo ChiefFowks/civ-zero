@@ -14,6 +14,7 @@
 #include "../radio/sx1262.h"
 #include "../radio/sx1262_linux.h"
 #include "config.h"
+#include "idleblank.h"
 #include "updatecheck.h"
 #include "version.h"
 #include "mirror.h"
@@ -154,6 +155,8 @@ int main(int argc, char** argv) {
   BatteryReading battery = readBattery();
   uint32_t lastBattery = monotonicMs();
   bool ecoPrev = false;
+  IdleBlank blank;
+  bool darkShown = false;
 
   const uint32_t tickMs = cfg.secondsPerTick * 1000u;
   uint32_t start = monotonicMs(), lastMs = start, tickAcc = 0, lastPoll = 0, lastDraw = 0, lastSave = start;
@@ -192,9 +195,12 @@ int main(int argc, char** argv) {
       if (ui.textMode() && ev.ch) ui.handleChar(ev.ch);
       else if (ui.handleKey(ev.key) == UiAction::Quit) quit = true;
     };
-    bool keyed = false;
-    for (const KeyEvent& ev : kb.poll()) { feed(ev); keyed = true; }
-    for (const KeyEvent& ev : mirror.takeEvents()) { feed(ev); keyed = true; }
+    std::vector<KeyEvent> evs = kb.poll();
+    for (const KeyEvent& ev : mirror.takeEvents()) evs.push_back(ev);
+    bool keyed = !evs.empty();
+    const bool dark = blank.update(ui.ecoActive(), ui.inputBusy(), keyed, now);   // Eco: the screen sleeps after 30 s idle
+    if (!blank.woke()) { for (const KeyEvent& ev : evs) feed(ev); }                 // the key that wakes the screen is ignored
+    if (dark != darkShown) { backlight.setBlank(dark); darkShown = dark; lastDraw = 0; }
     if (now - lastBattery >= 15000) { battery = readBattery(); lastBattery = now; }
     const bool eco = ui.ecoActive();                    // Eco: about one screen update a second, a longer nap per loop, dimmer backlight
     if (eco != ecoPrev) { backlight.setEco(eco); ecoPrev = eco; lastDraw = 0; }
@@ -222,7 +228,7 @@ int main(int argc, char** argv) {
       if (st.on != ledShown.on || st.color.r != ledShown.color.r || st.color.g != ledShown.color.g || st.color.b != ledShown.color.b) { led.set(st); ledShown = st; }
     }
 
-    if (keyed || now - lastDraw >= (eco ? 1000u : 100u)) {
+    if (!dark && (keyed || now - lastDraw >= (eco ? 1000u : 100u))) {   // nothing is drawn while the screen sleeps
       lastDraw = now;
       RadioInfo ri;
       ri.status = mgr.status(); ri.lora = mgr.active(RadioKind::Lora); ri.ble = mgr.active(RadioKind::Ble);
@@ -242,7 +248,7 @@ int main(int argc, char** argv) {
 
     if (now - lastSave >= 60000) { bool ok = eng.saveFile(savePath); writeLastRun(lastRunPath, wall); lastSave = now; ui.notifySaved(ok, now); lastDraw = 0; }
     if (args.seconds > 0 && now - start >= static_cast<uint32_t>(args.seconds) * 1000u) break;
-    ::usleep(eco ? 80000 : 25000);
+    ::usleep(dark ? 150000 : eco ? 80000 : 25000);
   }
 
   // ---- shutdown

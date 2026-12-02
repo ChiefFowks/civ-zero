@@ -82,11 +82,13 @@ class Backlight {
   ~Backlight() { restore(); }
   bool available() const { return !path_.empty(); }
   void setEco(bool on);                         // dims to about a quarter (never fully off) / restores
-  void restore();
+  void setBlank(bool on);                       // fully dark (Eco screen sleep) / back to the Eco or normal level
+  void restore();                               // back to the level the player had
  private:
+  void apply();
   std::string path_;                            // .../brightness
   long orig_ = -1, max_ = 0;
-  bool dimmed_ = false;
+  bool ecoWanted_ = false, blanked_ = false, changed_ = false;
 };
 
 uint32_t monotonicMs();

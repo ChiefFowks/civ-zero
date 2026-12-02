@@ -1,3 +1,3 @@
 // The app's own version. packaging/prepare-release.py rewrites this line on release day.
 #pragma once
-namespace cz { constexpr const char* kAppVersion = "1.0.1"; }
+namespace cz { constexpr const char* kAppVersion = "1.0.2"; }

@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "../app/config.h"
+#include "../app/idleblank.h"
 #include "../app/led.h"
 #include "../app/mirror.h"
 #include "../app/platform_linux.h"
@@ -212,6 +213,29 @@ void test_scene_animates_stays_inside_and_is_deterministic() {
   drawScene(e0, 0, 0, 240, 56, 0, 5000, 3, 100); drawScene(e8, 0, 0, 240, 56, 8, 5000, 3, 100);
   CHECK(std::memcmp(e0.data(), e8.data(), 240 * 60 * 2) != 0);             // each era looks different
   for (uint32_t t0 = 0; t0 < 200000; t0 += 7919) { drawScene(t, 0, 0, 240, 56, 6, t0, 2, 5000); drawScene(t, 0, 0, 240, 56, 11, t0, 2, 90000); }   // soak
+}
+
+void test_scene_night_sizes_and_richness() {
+  const uint32_t times[] = {1000, 20000, 38000, 45000, 52000, 70000};     // day, dusk, deep night, dawn
+  const int sizes[][2] = {{40, 24}, {120, 30}, {232, 40}, {232, 45}, {312, 64}, {97, 51}};
+  for (int era = 0; era < ERA_COUNT; era++)
+    for (auto& s : sizes)
+      for (uint32_t tm : times) {
+        Canvas c(s[0] + 6, s[1] + 6);                                         // a 3-pixel margin that must stay untouched
+        drawScene(c, 3, 3, s[0], s[1], era, tm, 11, 500);
+        bool bad = false;
+        for (int y = 0; y < c.h(); y++) for (int x = 0; x < c.w(); x++)
+          if ((x < 3 || x >= 3 + s[0] || y < 3 || y >= 3 + s[1]) && c.get(x, y) != col::bg) bad = true;
+        CHECK(!bad);
+      }
+  for (int era = 0; era < ERA_COUNT; era++) {                                  // the scenes are detailed: plenty of distinct colours, and night differs from day
+    Canvas day(312, 64), night(312, 64);
+    drawScene(day, 0, 0, 312, 64, era, 1000, 7, 500); drawScene(night, 0, 0, 312, 64, era, 45000, 7, 500);
+    std::vector<uint16_t> cols(day.data(), day.data() + 312 * 64);
+    std::sort(cols.begin(), cols.end()); cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+    CHECK(cols.size() >= 40);
+    CHECK(std::memcmp(day.data(), night.data(), 312 * 64 * 2) != 0);
+  }
 }
 
 void test_keyboard_text_mapping() {
@@ -619,7 +643,15 @@ void test_battery_and_backlight_files() {
     l.setEco(true); CHECK(cur() == 25); }                                  // destructor restores
   CHECK(cur() == 80);
   writeFile(bl + "/lcd/brightness", "10\n"); { Backlight l(bl); l.setEco(true); CHECK(cur() == 10); }   // already dim: untouched
-  Backlight none("/nonexistent-dir-xyz"); CHECK(!none.available()); none.setEco(true); none.setEco(false);
+  writeFile(bl + "/lcd/brightness", "80\n");                                // screen sleep: dark, then back to Eco level, then normal
+  { Backlight l(bl); l.setEco(true); CHECK(cur() == 25); l.setBlank(true); CHECK(cur() == 0); l.setBlank(false); CHECK(cur() == 25);
+    l.setBlank(true); l.setEco(false); CHECK(cur() == 0); l.setBlank(false); CHECK(cur() == 80);          // Eco turned off while dark
+    l.setBlank(true); CHECK(cur() == 0); }                                                                 // destructor from dark
+  CHECK(cur() == 80);
+  writeFile(bl + "/lcd/brightness", "10\n"); { Backlight l(bl); l.setEco(true); l.setBlank(true); CHECK(cur() == 0); l.setBlank(false); CHECK(cur() == 10); }
+  CHECK(cur() == 10);
+  Backlight none("/nonexistent-dir-xyz"); none.setBlank(true); none.setBlank(false);
+ CHECK(!none.available()); none.setEco(true); none.setEco(false);
   std::string cmd = "rm -rf " + root; if (std::system(cmd.c_str()) != 0) {}
 }
 
@@ -858,6 +890,32 @@ void test_update_check() {
   ui.update.state = StoreUpdate::Failed; ui.update.error = "no connection"; ui.render(c, 0, 1700000000, ri);
 }
 
+void test_idle_blank() {
+  const uint32_t D = IdleBlank::kDelayMs;
+  IdleBlank b;
+  CHECK(!b.update(false, false, false, 100000));                       // Eco off: never dark, however long it is idle
+  CHECK(!b.update(false, false, false, 100000 + 10 * D));
+  b.update(false, false, false, 999990);                               // the previous pass, Eco still off
+  CHECK(!b.update(true, false, false, 1000000));                        // Eco just turned on: the clock starts now
+  CHECK(!b.update(true, false, false, 1000000 + D - 20));
+  CHECK(b.update(true, false, false, 1000000 + D) && b.dark() && !b.woke());
+  CHECK(b.update(true, false, false, 1000000 + 5 * D));                 // stays dark
+  CHECK(!b.update(true, false, true, 1000000 + 5 * D + 10) && b.woke());   // a key wakes it and is flagged to be ignored
+  CHECK(!b.update(true, false, true, 1000000 + 5 * D + 20) && !b.woke());  // the next key counts
+  CHECK(!b.update(true, false, false, 1000000 + 5 * D + 20 + D - 1));       // timer restarted by the key
+  CHECK(b.update(true, false, false, 1000000 + 5 * D + 20 + D));
+  CHECK(!b.update(false, false, false, 1000000 + 6 * D) && !b.woke());      // turning Eco off lights the screen, no key swallowed
+  IdleBlank c;
+  c.update(true, false, false, 0);
+  CHECK(!c.update(true, true, false, D * 3));                              // a naming / chat / confirm screen is open: never dark
+  CHECK(!c.update(true, false, false, D * 3 + D - 1) && c.update(true, false, false, D * 3 + D));
+  CHECK(!c.update(true, true, false, D * 9) && !c.dark());                 // busy wakes the screen too
+  // the UI reports when such a screen is open
+  Engine e(33); Ui ui(e);
+  CHECK(!ui.inputBusy());
+  ui.promptName(false); CHECK(ui.inputBusy());
+}
+
 int main() {
   test_pre_singularity_joins_collective();
   test_code_helpers_and_sealing();
@@ -867,6 +925,7 @@ int main() {
   test_clean_name_rename_and_reset();
   test_ui_naming_and_reset_flow();
   test_scene_animates_stays_inside_and_is_deterministic();
+  RUN(test_scene_night_sizes_and_richness);
   test_keyboard_text_mapping();
   test_ui_small_screen_keeps_tab_bar();
   RUN(test_tones);
@@ -886,6 +945,7 @@ int main() {
   RUN(test_chat_page);
   RUN(test_stats_page_and_autosave_notice);
   RUN(test_update_check);
+  RUN(test_idle_blank);
   std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
