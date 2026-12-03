@@ -12,7 +12,7 @@ std::string settingsToText(const UiSettings& s) {
   std::ostringstream o;
   o << "sound=" << (s.sound ? 1 : 0) << "\nvolume=" << s.volume << "\neco=" << (s.eco ? 1 : 0)
     << "\nled=" << (s.led ? 1 : 0) << "\nsavenotice=" << (s.saveNotice ? 1 : 0)
-    << "\nupdatecheck=" << (s.checkUpdates ? 1 : 0) << "\n";
+    << "\nupdatecheck=" << (s.checkUpdates ? 1 : 0) << "\nfastcharge=" << (s.fastCharge ? 1 : 0) << "\n";
   return o.str();
 }
 
@@ -30,6 +30,7 @@ void settingsFromText(const std::string& text, UiSettings& s) {
     if (!digits) continue;
     int n = std::atoi(v.c_str());
     if (k == "sound") s.sound = n != 0;
+    else if (k == "fastcharge") s.fastCharge = n != 0;
     else if (k == "volume") s.volume = std::max(0, std::min(3, n));
     else if (k == "eco") s.eco = n != 0;
     else if (k == "led") s.led = n != 0;
@@ -147,6 +148,8 @@ void Ui::drawStats(Canvas& c) {
       {"Peak pop", fmtNum(s.peakPop)},
       {"Allies", std::to_string(allies) + " (" + std::to_string(s.alliances) + " made)"},
       {"Msgs", std::to_string(s.msgsSent) + " out " + std::to_string(s.msgsRecv) + " in"},
+      {"Converted", std::to_string(s.converted)},
+      {"Dread", nowS_ < e_.dip.dreadUntilS ? fmtAgo(e_.dip.dreadUntilS - nowS_) + " left" : std::string("none")},
   };
   const Row right[] = {
       {"Civs met", std::to_string(s.civsMet)},
@@ -156,30 +159,35 @@ void Ui::drawStats(Canvas& c) {
       {"Raids lost", std::to_string(s.raidsLost)},
       {"Repelled", std::to_string(s.defended)},
       {"Plundered", std::to_string(s.plundered)},
+      {"Fled", std::to_string(s.fled) + "x"},
+      {"Chronicle", std::to_string(e_.chronicle.size()) + " entries"},
   };
   c.text(6, 18, "Your people", col::accent);
   c.text(colW + 6, 18, "Dealings", col::accent);
   c.rect(colW, 17, 1, c.h() - 32, col::line);
   int y = 18 + st + 1;
+  const int limit = c.h() - 16;
   for (const Row& r : left) {
+    if (y + 9 > limit) break;
     c.text(6, y, r.first, col::dim);
     c.textRight(colW - 6, y, Canvas::fit(r.second, colW - 12 - c.textWidth(r.first) - 6), col::text);
     y += st;
   }
   y = 18 + st + 1;
   for (const Row& r : right) {
+    if (y + 9 > limit) break;
     c.text(colW + 6, y, r.first, col::dim);
     c.textRight(c.w() - 6, y, r.second, col::text);
     y += st;
   }
-  if (!tight) {                                              // loot totals fit on the taller screen only
+  if (!tight && y + 2 + 9 <= limit) {                        // loot totals fit on the taller screen only
     c.text(colW + 6, y + 2, "Loot won", col::dim);   c.textRight(c.w() - 6, y + 2, fmtNum(s.lootTaken), col::good);
   }
 }
 
 // ------------------------------------------------------------------ settings
 namespace {
-enum SetAct { ASound, AVolume, AEco, ALed, ASaveNote, ACheckStart, ACheckNow, ARename, ACode, AReset, ABlocked, AInfo };
+enum SetAct { ASound, AVolume, AEco, AFast, AShare, ALed, ASaveNote, ACheckStart, ACheckNow, ARename, ACode, AReset, ABlocked, AInfo };
 }
 
 std::vector<Ui::SettingRow> Ui::settingsRows() const {
@@ -206,6 +214,8 @@ std::vector<Ui::SettingRow> Ui::settingsRows() const {
   o.push_back({"Enter a code", ">", col::accent, ACode});
   o.push_back({"Reset game", ">", col::bad, AReset});
   o.push_back({"Blocked senders", std::to_string(e_.chat.blocked.size()) + (e_.chat.blocked.empty() ? "" : "  (Enter clears)"), e_.chat.blocked.empty() ? col::dim : col::warn, ABlocked});
+  o.push_back({"Fast when charging", settings.fastCharge ? (r.charging ? "on (x4 now)" : "on") : "off", settings.fastCharge ? col::good : col::dim, AFast});
+  o.push_back({"Save share card", "> Enter", col::accent, AShare});
   o.push_back({"Radio", r.status, (r.lora || r.ble) ? col::good : col::bad, AInfo});
   o.push_back({"LoRa", r.lora ? "active" : "not available", r.lora ? col::good : col::dim, AInfo});
   o.push_back({"Bluetooth", r.ble ? "active" : "not available", r.ble ? col::good : col::dim, AInfo});
@@ -228,6 +238,8 @@ void Ui::activateSetting(int action) {
     case ASound: settings.sound = !settings.sound; settingsDirty_ = true; break;
     case AVolume: settings.volume = (settings.volume + 1) % 4; settingsDirty_ = true; break;
     case AEco: settings.eco = !settings.eco; settingsDirty_ = true; break;
+    case AFast: settings.fastCharge = !settings.fastCharge; settingsDirty_ = true; break;
+    case AShare: shareReq_ = true; break;
     case ALed: settings.led = !settings.led; settingsDirty_ = true; break;
     case ASaveNote: settings.saveNotice = !settings.saveNotice; settingsDirty_ = true; break;
     case ACheckStart: settings.checkUpdates = !settings.checkUpdates; settingsDirty_ = true; break;
@@ -262,7 +274,7 @@ void Ui::drawSettings(Canvas& c) {
   if (setTop_ > 0) c.textRight(c.w() - 4, top - 1, "^", col::dim);
   if (setTop_ + vis < n) c.textRight(c.w() - 4, hintY - 10, "v", col::dim);
   const int act = rows[setSel_].action;
-  const char* hint = act == AInfo ? "F/X move" : act == ABlocked || act == ACheckNow || act == ARename || act == ACode || act == AReset ? "Enter select    F/X move" : "Enter change    F/X move";
+  const char* hint = act == AInfo ? "F/X move" : act == AShare || act == ABlocked || act == ACheckNow || act == ARename || act == ACode || act == AReset ? "Enter select    F/X move" : "Enter change    F/X move";
   c.text(8, hintY, hint, col::dim);
 }
 

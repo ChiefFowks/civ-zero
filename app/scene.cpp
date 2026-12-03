@@ -971,63 +971,126 @@ void person(Ctx& k, int ax, int gy, int dir, bool moving, int role, bool working
 
 void drawScript(Canvas& c, int x, int y, int w, int h, const std::vector<uint8_t>& s, uint32_t nowMs) {
   if (w < 8 || h < 8) return;
-  Ctx k{c, x, y, w, h, y + h - 1, nowMs, nowMs / 1000.f, 0.f, 0, 0};
+  Ctx k{c, x, y, w, h, y + h - 1, nowMs, nowMs / 1000.f, 0.f, 11, 0};
   c.rect(x, y, w, h, rgb(0, 0, 0));
   const float sc = std::min(w, h) / 255.f;
   auto X = [&](int v) { return x + static_cast<int>(v * (w - 1) / 255.f + 0.5f); };
   auto Y = [&](int v) { return y + static_cast<int>(v * (h - 1) / 255.f + 0.5f); };
+  auto blendDisc = [&](int cx, int cy, int r, uint16_t col, float f) {                     // a translucent disc: soft glow
+    for (int j = -r; j <= r; j++) for (int i = -r; i <= r; i++) if (i * i + j * j <= r * r) blendPx(k, cx + i, cy + j, col, f);
+  };
   size_t p = 0;
+  uint16_t accent = rgb(200, 190, 255);                                                      // colour of the last bright thing drawn: tints the motes
   auto need = [&](size_t n) { return p + n <= s.size(); };
   auto col3 = [&](size_t i) { return rgb(s[i], s[i + 1], s[i + 2]); };
   for (int guard = 0; guard < 256 && p < s.size(); guard++) {
     uint8_t op = s[p++];
     switch (op) {
-      case 1: {  // sky gradient
+      case 1: {  // sky gradient, dithered so it is smooth, with slow bands of colour drifting through it
         if (!need(6)) return;
         uint16_t a = col3(p), b = col3(p + 3); p += 6;
-        for (int j = 0; j < h; j++) c.rect(x, y + j, w, 1, blend(a, b, static_cast<float>(j) / h));
+        k.skyTop = a; k.skyBot = b; unpack(a, k.sk1[0], k.sk1[1], k.sk1[2]); unpack(b, k.sk2[0], k.sk2[1], k.sk2[2]);
+        for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) c.pixel(x + i, y + j, skyAt(k, x + i, j));
         k.sky = blend(a, b, 0.5f);
+        nebula(k);
         break;
       }
-      case 2: { if (!need(7)) return; k.rect(X(s[p]), Y(s[p + 1]), std::max(1, static_cast<int>(s[p + 2] * w / 255.f)), std::max(1, static_cast<int>(s[p + 3] * h / 255.f)), col3(p + 4)); p += 7; break; }
-      case 3: {  // pulsing disc
+      case 2: {
+        if (!need(7)) return;
+        int rx = X(s[p]), ry = Y(s[p + 1]), rw = std::max(1, static_cast<int>(s[p + 2] * w / 255.f)), rh = std::max(1, static_cast<int>(s[p + 3] * h / 255.f));
+        uint16_t col = col3(p + 4); p += 7;
+        k.rect(rx, ry, rw, rh, col);
+        if (rw > w / 2) {                                                                    // a wide strip is a floor: glowing top edge, pulsing seams, soft reflection
+          float pulse = 0.5f + 0.5f * std::sin(k.ft * 1.4f);
+          k.rect(rx, ry, rw, 1, lighten(col, 0.45f + 0.25f * pulse));
+          for (int i = 0; i < rw; i += 14) k.rect(rx + i, ry + 1, 1, std::max(0, rh - 1), blend(col, accent, 0.25f + 0.25f * pulse));
+          for (int j = 1; j < rh; j += 3) for (int i = 0; i < rw; i++) blendPx(k, rx + i, ry + j, accent, 0.05f);
+        }
+        break;
+      }
+      case 3: {  // pulsing disc with a soft halo
         if (!need(8)) return;
         float pulse = std::sin(k.ft * s[p + 4] * 0.2f) * s[p + 3] * sc;
-        k.disc(X(s[p]), Y(s[p + 1]), std::max(1, static_cast<int>(s[p + 2] * sc + pulse)), col3(p + 5)); p += 8; break;
+        int cx = X(s[p]), cy = Y(s[p + 1]), r = std::max(1, static_cast<int>(s[p + 2] * sc + pulse));
+        uint16_t col = col3(p + 5); p += 8;
+        if (r >= 3) { blendDisc(cx, cy, r + 5, col, 0.05f); blendDisc(cx, cy, r + 3, col, 0.07f); blendDisc(cx, cy, r + 1, col, 0.10f); }
+        k.disc(cx, cy, r, col);
+        if (r >= 5) { k.disc(cx - r / 3, cy - r / 3, std::max(1, r / 3), lighten(col, 0.4f)); accent = lighten(col, 0.3f); }   // highlight
+        break;
       }
-      case 4: {  // expanding ring
+      case 4: {  // expanding rings: two waves, the second half a cycle behind
         if (!need(7)) return;
-        float ph = std::fmod(k.ft * s[p + 3] * 0.02f, 1.f), r = s[p + 2] * sc * (1.f + ph);
-        k.ring(X(s[p]), Y(s[p + 1]), std::max(1, static_cast<int>(r)), blend(k.sky, col3(p + 4), 1.f - ph)); p += 7; break;
+        for (int wv = 0; wv < 2; wv++) {
+          float ph = std::fmod(k.ft * s[p + 3] * 0.02f + wv * 0.5f, 1.f), r = s[p + 2] * sc * (1.f + ph);
+          k.ring(X(s[p]), Y(s[p + 1]), std::max(1, static_cast<int>(r)), blend(k.sky, col3(p + 4), (1.f - ph) * (wv ? 0.55f : 1.f)));
+        }
+        p += 7; break;
       }
       case 5: { if (!need(7)) return; k.line(X(s[p]), Y(s[p + 1]), X(s[p + 2]), Y(s[p + 3]), col3(p + 4)); p += 7; break; }
-      case 6: {  // orbiting dots
+      case 6: {  // orbiting dots, each trailing a comet tail
         if (!need(9)) return;
         int n = std::min<int>(s[p + 4], 24), sz = std::max(1, static_cast<int>(s[p + 5] * sc));
+        uint16_t col = col3(p + 6);
         for (int i = 0; i < n; i++) {
-          float a = k.ft * s[p + 3] * 0.05f + 6.2831853f * i / std::max(1, n);
-          int dx = static_cast<int>(std::cos(a) * s[p + 2] * sc), dy = static_cast<int>(std::sin(a) * s[p + 2] * sc * 0.45f);
-          k.rect(X(s[p]) + dx - sz / 2, Y(s[p + 1]) + dy - sz / 2, sz, sz, col3(p + 6));
+          for (int tr = 6; tr >= 0; tr--) {
+            float a = k.ft * s[p + 3] * 0.05f - tr * 0.07f + 6.2831853f * i / std::max(1, n);
+            int dx = static_cast<int>(std::cos(a) * s[p + 2] * sc), dy = static_cast<int>(std::sin(a) * s[p + 2] * sc * 0.45f);
+            int ox = X(s[p]) + dx - sz / 2, oy = Y(s[p + 1]) + dy - sz / 2;
+            if (tr == 0) { blendDisc(ox + sz / 2, oy + sz / 2, sz + 2, col, 0.14f); k.rect(ox, oy, sz, sz, col); k.px(ox, oy, lighten(col, 0.5f)); }
+            else blendPx(k, ox + sz / 2, oy + sz / 2, col, 0.5f * (1.f - tr / 7.f));
+          }
         }
         p += 9; break;
       }
-      case 7: {  // twinkling stars
+      case 7: {  // twinkling stars: varied brightness, the brightest ones flare into a cross
         if (!need(4)) return;
-        int n = std::min<int>(s[p], 120);
-        for (int i = 0; i < n; i++) { uint32_t hh = hsh(i * 2654435761u + 77); if (((nowMs / 500 + i) % 6) != 0) k.px(x + static_cast<int>(hh % w), y + static_cast<int>((hh >> 9) % h), col3(p + 1)); }
+        int n = std::min<int>(s[p], 120); uint16_t col = col3(p + 1);
+        for (int i = 0; i < n; i++) {
+          uint32_t hh = hsh(i * 2654435761u + 77); int sx = x + static_cast<int>(hh % w), sy = y + static_cast<int>((hh >> 9) % h);
+          if (((nowMs / 500 + i) % 6) == 0) continue;
+          bool bright = i % 9 == 0, flare = bright && ((nowMs / 400 + i) % 5 < 2);
+          k.px(sx, sy, bright ? lighten(col, 0.4f) : (i % 3 ? shade(col, 0.7f) : col));
+          if (flare) { blendPx(k, sx - 1, sy, col, 0.6f); blendPx(k, sx + 1, sy, col, 0.6f); blendPx(k, sx, sy - 1, col, 0.6f); blendPx(k, sx, sy + 1, col, 0.6f); }
+        }
         p += 4; break;
       }
-      case 8: {  // pulsing beam
+      case 8: {  // pulsing beam with a halo either side
         if (!need(7)) return;
         float f = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(k.ft * 3.f + s[p]));
-        k.line(X(s[p]), Y(s[p + 1]), X(s[p + 2]), Y(s[p + 3]), blend(k.sky, col3(p + 4), f)); p += 7; break;
+        int x1 = X(s[p]), y1 = Y(s[p + 1]), x2 = X(s[p + 2]), y2 = Y(s[p + 3]); uint16_t col = col3(p + 4); p += 7;
+        bool steep = std::abs(y2 - y1) > std::abs(x2 - x1);
+        for (int d = -1; d <= 1; d += 2) {
+          int dx = steep ? d : 0, dy = steep ? 0 : d;
+          int sx = x1 + dx, sy = y1 + dy, ex = x2 + dx, ey = y2 + dy;
+          int steps = std::max(std::abs(ex - sx), std::abs(ey - sy)); if (steps < 1) steps = 1;
+          for (int i = 0; i <= steps; i++) blendPx(k, sx + (ex - sx) * i / steps, sy + (ey - sy) * i / steps, col, 0.22f * f);
+        }
+        k.line(x1, y1, x2, y2, blend(k.sky, col, f));
+        break;
       }
       default: return;                       // unknown op: stop rather than guess
     }
   }
+  for (int i = 0; i < 24; i++) {             // motes of light rising through the whole scene
+    uint32_t hh = hsh(i * 313 + 5); float ph = std::fmod(k.ft * 0.22f + (hh % 100) / 100.f, 1.f);
+    int mx = x + static_cast<int>(hh % w) + static_cast<int>(std::sin(k.ft + i) * 2), my = y + h - 1 - static_cast<int>(ph * (h - 2));
+    blendPx(k, mx, my, accent, 0.85f * (1.f - ph));
+    if (i % 4 == 0) { blendPx(k, mx + 1, my, accent, 0.3f * (1.f - ph)); blendPx(k, mx, my + 1, accent, 0.3f * (1.f - ph)); }
+  }
 }
 
-const std::vector<uint8_t>& collectiveScript() {
+static const std::vector<uint8_t>& warmindScript() {   // red and angry: spires, converging beams, a slit-eyed core
+  static const std::vector<uint8_t> s = {1,20,0,4,120,10,10,7,60,255,90,70,2,0,205,5,41,40,6,8,2,0,205,5,2,255,70,40,2,31,186,3,60,40,6,8,2,31,186,3,2,255,70,40,2,62,197,5,49,40,6,8,2,62,197,5,2,255,70,40,2,93,190,5,56,40,6,8,2,93,190,5,2,255,70,40,2,125,183,3,63,40,6,8,2,125,183,3,2,255,70,40,2,156,182,3,64,40,6,8,2,156,182,3,2,255,70,40,2,187,190,4,56,40,6,8,2,187,190,4,2,255,70,40,2,218,185,3,61,40,6,8,2,218,185,3,2,255,70,40,2,250,208,5,38,40,6,8,2,250,208,5,2,255,70,40,2,0,246,255,10,60,8,8,8,255,120,128,120,255,60,40,8,255,255,128,120,255,60,40,8,128,255,128,120,255,60,40,8,0,255,128,120,255,60,40,8,0,120,128,120,255,60,40,8,0,0,128,120,255,60,40,8,127,0,128,120,255,60,40,8,255,0,128,120,255,60,40,4,128,120,26,9,255,60,40,4,128,120,48,7,255,140,50,4,128,120,76,5,200,30,30,3,128,120,60,6,9,50,0,0,3,128,120,44,7,14,130,10,10,3,128,120,32,6,16,220,30,20,3,128,120,20,5,20,255,110,40,3,128,120,9,3,26,255,240,200,2,108,118,40,4,0,0,0,5,104,114,152,124,255,230,120,6,128,120,92,12,6,3,255,120,60};
+  return s;
+}
+static const std::vector<uint8_t>& omegaScript() {     // fire and calm fused: twin suns, gold and violet beams
+  static const std::vector<uint8_t> s = {1,6,0,22,70,30,110,7,70,255,230,170,2,0,200,3,46,30,16,60,2,0,200,3,2,255,210,110,2,35,195,5,51,30,16,60,2,35,195,5,2,255,210,110,2,71,217,3,29,30,16,60,2,71,217,3,2,255,210,110,2,107,186,3,60,30,16,60,2,107,186,3,2,255,210,110,2,142,197,5,49,30,16,60,2,142,197,5,2,255,210,110,2,178,217,5,29,30,16,60,2,178,217,5,2,255,210,110,2,214,207,3,39,30,16,60,2,214,207,3,2,255,210,110,2,250,215,4,31,30,16,60,2,250,215,4,2,255,210,110,2,0,246,255,10,20,10,40,8,255,118,128,118,255,220,120,8,255,255,128,118,255,220,120,8,220,255,128,118,255,220,120,8,35,255,128,118,255,220,120,8,0,255,128,118,255,220,120,8,0,118,128,118,255,220,120,8,0,0,128,118,255,220,120,8,35,0,128,118,255,220,120,8,220,0,128,118,255,220,120,8,255,0,128,118,255,220,120,8,255,118,128,118,150,120,255,8,255,255,128,118,150,120,255,8,0,255,128,118,150,120,255,8,0,118,128,118,150,120,255,8,0,0,128,118,150,120,255,8,255,0,128,118,150,120,255,4,128,118,24,9,255,255,255,4,128,118,44,7,255,90,70,4,128,118,64,6,90,170,255,4,128,118,88,4,255,215,110,3,100,118,22,4,9,255,60,40,3,156,118,22,4,9,70,130,255,3,128,118,56,6,8,70,40,120,3,128,118,40,6,12,190,120,230,3,128,118,28,5,14,255,200,110,3,128,118,16,4,18,255,245,200,3,128,118,7,2,26,255,255,255,6,128,118,96,9,6,3,255,90,70,6,128,118,72,13,6,3,90,160,255};
+  return s;
+}
+
+const std::vector<uint8_t>& collectiveScript(int form) {
+  if (form == 2) return warmindScript();
+  if (form == 3) return omegaScript();
   static const std::vector<uint8_t> s = {
     1, 4, 10, 30, 10, 60, 90,  7, 70, 200, 230, 255,
     8, 0, 255, 128, 128, 80, 220, 255,  8, 255, 255, 128, 128, 80, 220, 255,

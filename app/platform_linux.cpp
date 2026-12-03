@@ -325,7 +325,7 @@ void Speaker::reap() {
 }
 void Speaker::play(EventKind kind, int volume) {
   reap();
-  if (pid_ > 0) { if (kind != EventKind::Danger) return; ::kill(pid_, SIGTERM); ::waitpid(pid_, nullptr, 0); pid_ = 0; }
+  if (pid_ > 0) { if (kind != EventKind::Danger && kind != EventKind::RedDawn && kind != EventKind::Awe) return; ::kill(pid_, SIGTERM); ::waitpid(pid_, nullptr, 0); pid_ = 0; }
   std::string file = path(kind, volume);
   if (file.empty()) return;
   pid_t p = ::fork();

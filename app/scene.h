@@ -17,7 +17,7 @@ void drawScene(Canvas& c, int x, int y, int w, int h, int era, uint32_t nowMs, u
 // entirely by the program. Malformed programs stop early and never draw outside.
 void drawScript(Canvas& c, int x, int y, int w, int h, const std::vector<uint8_t>& script, uint32_t nowMs);
 
-const std::vector<uint8_t>& collectiveScript();   // the scene shown to a people that has joined the collective
+const std::vector<uint8_t>& collectiveScript(int form = 1);   // form: 1 Singularity, 2 Warmind, 3 Omega   // the scene shown to a people that has joined the collective
 
 int sceneActorCount(int pop);   // exposed for tests
 

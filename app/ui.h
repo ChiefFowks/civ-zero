@@ -35,6 +35,7 @@ struct UiSettings {
   bool led = true;                   // blink the LED for events
   bool saveNotice = true;            // show "Game saved" after an automatic save
   bool checkUpdates = true;          // look for a newer version in the store when the app starts
+  bool fastCharge = false;           // run the world 4x faster while the device is charging
 };
 
 // Result of the store check, filled in by the platform (only on devices that can check).
@@ -47,6 +48,9 @@ struct StoreUpdate {
 // Settings are kept in a small text file (sound/volume/eco/led/savenotice/updatecheck, one key=value per line).
 std::string settingsToText(const UiSettings& s);
 void settingsFromText(const std::string& text, UiSettings& s);   // unknown / bad lines are ignored
+// A short summary of what happened while the app was closed.
+struct AwaySnapshot { int era = 0, techs = 0; float pop = 0; uint32_t plundered = 0, defended = 0, alliances = 0; };
+std::vector<std::string> awayRecap(const AwaySnapshot& before, const AwaySnapshot& after, uint32_t elapsedS, uint32_t turns);   // empty = nothing worth showing
 enum Page : int { PgCiv = 0, PgPeers, PgChat, PgLog, PgStats, PgSettings, kPageCount };
 constexpr int kEcoAutoBattery = 15;  // Eco turns itself on at or below this percent (unless charging)
 
@@ -76,6 +80,12 @@ class Ui {
   // Call after every automatic save. Shows "Game saved" (if the player wants it); a failed save is always shown.
   void notifySaved(bool ok, uint32_t nowMs);
   bool takeSettingsChanged() { bool r = settingsDirty_; settingsDirty_ = false; return r; }   // true once after a change: write the settings file
+  // Overlays and requests
+  void showRecap(const std::vector<std::string>& lines) { if (!lines.empty()) { recap_ = lines; mode_ = Mode::Recap; } }
+  bool takeShareRequest() { bool r = shareReq_; shareReq_ = false; return r; }       // true once after "Save share card" was chosen
+  void drawShareCard(Canvas& c, uint32_t nowMs);                                      // a 320x170 picture of this civilization
+  bool fastActive() const { return fastOn_; }                                         // 4x speed in effect (charging + switched on); valid after render()
+  bool dreadActive() const { return nowS_ < e_.dip.dreadUntilS; }
   bool composingChat() const { return mode_ == Mode::Chat; }
   const std::string& chatBuffer() const { return chatBuf_; }
   int settingsSelection() const { return setSel_; }
@@ -102,6 +112,11 @@ class Ui {
   void drawChat(Canvas& c);
   void drawStats(Canvas& c);
   void drawSettings(Canvas& c);
+  void drawChronicle(Canvas& c);
+  void drawComet(Canvas& c, uint32_t nowMs);
+  void drawEffect(Canvas& c, uint32_t nowMs);
+  void drawRecap(Canvas& c);
+  void sceneBlock(Canvas& c, int x, int y, int w, int h, uint32_t nowMs);
   void drawChatBox(Canvas& c, uint32_t nowMs);
   struct SettingRow { std::string label, value; uint16_t vcol; int action; };
   std::vector<SettingRow> settingsRows() const;
@@ -119,7 +134,7 @@ class Ui {
 
   Engine& e_;
   std::deque<Toast> toasts_;
-  enum class Mode : uint8_t { Normal, ConfirmReset, Name, Code, Chat };
+  enum class Mode : uint8_t { Normal, ConfirmReset, Name, Code, Chat, Recap };
   Mode mode_ = Mode::Normal;
   std::string nameBuf_, suggestion_, codeBuf_, codeMsg_;
   bool codeOk_ = false;
@@ -128,7 +143,10 @@ class Ui {
   uint32_t suggestN_ = 0;
   bool confirmQuit_ = false;
   int peerSel_ = 0, logScroll_ = 0;
-  bool ecoOn_ = false, updateReq_ = false;
+  bool ecoOn_ = false, updateReq_ = false, shareReq_ = false, fastOn_ = false, chronView_ = false;
+  std::vector<std::string> recap_;
+  EventKind effect_ = EventKind::Info;                // Awe / RedDawn while a full-screen effect plays
+  uint32_t effectStartMs_ = 0, effectEndMs_ = 0;
   std::string chatBuf_, chatMsg_;
   int chatSel_ = 0, chatTop_ = 0;          // selected message counted from the newest; first visible one
   int setSel_ = 0, setTop_ = 0;

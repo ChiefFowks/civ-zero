@@ -103,11 +103,11 @@ void collectKeys(std::vector<KeyEvent>& out, bool typing) {
 std::vector<int16_t> g_tone[2];
 int g_toneIdx = 0;
 void playAlert(EventKind kind, int volume) {
-  if (kind != EventKind::Danger && M5Cardputer.Speaker.isPlaying()) return;
+  if (kind != EventKind::Danger && kind != EventKind::RedDawn && M5Cardputer.Speaker.isPlaying()) return;
   g_toneIdx ^= 1;
   g_tone[g_toneIdx] = makeTone(kind, volume);
   M5Cardputer.Speaker.setVolume(80 + volume * 50);
-  M5Cardputer.Speaker.playRaw(g_tone[g_toneIdx].data(), g_tone[g_toneIdx].size(), kToneRate, false, 1, -1, kind == EventKind::Danger);
+  M5Cardputer.Speaker.playRaw(g_tone[g_toneIdx].data(), g_tone[g_toneIdx].size(), kToneRate, false, 1, -1, kind == EventKind::Danger || kind == EventKind::RedDawn);
 }
 
 uint32_t randomSeed() { return esp_random() ^ (static_cast<uint32_t>(micros()) << 7); }

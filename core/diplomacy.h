@@ -29,6 +29,14 @@ struct DipTunables {  // seconds; tests shrink these
   uint32_t threatS = 2 * 86400;     // "recently raided" window
 };
 
+// What kind of Singularity-kind entity a beacon announces: 0 none, 1 Singularity, 2 Warmind, 3 Omega (signer role or member bit).
+inline uint8_t entityFormOf(uint8_t flags) {
+  if (flags & 4 || flags & 32) return 3;
+  if (flags & 2 || flags & 16) return 2;
+  if (flags & 1 || flags & 8) return 1;
+  return 0;
+}
+
 struct Peer {
   uint32_t id = 0;
   std::string name;
@@ -38,6 +46,7 @@ struct Peer {
   uint32_t firstMetS = 0, lastHeardS = 0, lastEncounterS = 0, lastTradeS = 0;
   uint32_t lastRaidFromS = 0;
   uint16_t encounters = 0;
+  uint8_t flags = 0;        // last beacon flags (transient): see Attestation::beaconFlags
   int16_t relation = 0;     // -100..100
   bool allied = false;
   // transient (not saved)
@@ -55,7 +64,8 @@ class Diplomacy {
   DipTunables t;
   std::vector<Peer> peers;
   std::vector<std::vector<uint8_t>> outbox;
-  uint32_t shieldUntilS = 0, lastRaidSentS = 0, lastRaidedS = 0, nextBeaconS = 0;
+  uint32_t dreadUntilS = 0;           // Red Dawn: raids on us are harder to win and trade slows until then
+  uint32_t shieldUntilS = 0, fearUntilS = 0, lastRaidSentS = 0, lastRaidedS = 0, nextBeaconS = 0;
   uint16_t nextId = 1;
 
   Stats* stats = nullptr;             // lifetime counters (owned by the Engine)

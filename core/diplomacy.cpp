@@ -181,6 +181,12 @@ void Diplomacy::onBeacon(const Frame& f, uint32_t nowS) {
   }
   p->name = name; p->era = era; p->pop = pop; p->atk = atk; p->def = def; p->techMask = mask;
   p->lastHeardS = nowS;
+  {                                                                   // seeing a people newly join a Singularity beside us
+    const bool wasKind = entityFormOf(p->flags) != 0, isKind = entityFormOf(flags) != 0;
+    const bool weAre = att && ((att->beaconFlags() & 0x3F) != 0);
+    if (!isNew && !wasKind && isKind && weAre && stats) stats->converted++;
+    p->flags = flags;
+  }
   if (att && flags) att->onBeaconFlags(f.src, flags, nowS);
   if (isNew && stats) stats->civsMet++;
   if (isNew)
@@ -190,7 +196,7 @@ void Diplomacy::onBeacon(const Frame& f, uint32_t nowS) {
 
 // ------------------------------------------------------------ trade
 void Diplomacy::planTrade(Peer& p, uint32_t nowS) {
-  if (civ_.pers.dark || p.relation < -20 || p.pendTradeId || since(nowS, p.lastTradeS) < t.tradeEveryS) return;
+  if (civ_.pers.dark || p.relation < -20 || p.pendTradeId || since(nowS, p.lastTradeS) < t.tradeEveryS * (nowS < dreadUntilS ? 3u : 1u)) return;   // Dread: trade slows
   float surplus[4], deficit[4];
   for (int r = 0; r < 4; r++) {
     float tg = civ_.target(r);
@@ -285,7 +291,7 @@ void Diplomacy::shareTech(Peer& p, uint32_t nowS) {
 
 // ------------------------------------------------------------ raids
 void Diplomacy::planRaid(Peer& p, uint32_t nowS) {
-  if (!civ_.pers.dark || p.allied || p.pendRaidId) return;
+  if (!civ_.pers.dark || p.allied || p.pendRaidId || nowS < fearUntilS) return;
   if (lastRaidSentS && since(nowS, lastRaidSentS) < t.raidCooldownS) return;
   if (civ_.soldiers() < 2.f || p.pop < 8) return;
   if (p.def > civ_.attack() * 0.9f) return;  // only hit targets that look weaker
@@ -329,7 +335,7 @@ void Diplomacy::onRaid(const Frame& f, uint32_t nowS) {
   shieldUntilS = nowS + t.raidShieldS;
   lastRaidedS = nowS;
 
-  float ratio = atk / (civ_.defense() + 1.f);
+  float ratio = atk / (civ_.defense() * (nowS < dreadUntilS ? 1.5f : 1.f) + 1.f);   // under Dread our people stand firmer
   bool win = rng_.chance(std::pow(ratio, 3.f) / (1.f + std::pow(ratio, 3.f)));
   uint16_t loot[4] = {0, 0, 0, 0};
   uint16_t attackerLoss;

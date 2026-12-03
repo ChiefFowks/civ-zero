@@ -1,11 +1,12 @@
 #include "ui.h"
+#include "version.h"
 #include "scene.h"
 #include <algorithm>
 #include <cmath>
 
 namespace cz {
 
-static const uint16_t kKindCol[] = {col::dim, col::gold, col::accent, col::good, col::bad, col::accent};
+static const uint16_t kKindCol[] = {col::dim, col::gold, col::accent, col::good, col::bad, col::accent, rgb(255, 240, 200), rgb(255, 60, 60)};
 static uint16_t kindColor(EventKind k) { return kKindCol[static_cast<int>(k)]; }
 
 std::string Ui::fmtNum(double v) {
@@ -112,6 +113,7 @@ UiAction Ui::handleKey(Key k) {
   if (mode_ == Mode::Name) return handleNameKey(k);
   if (mode_ == Mode::Code) return handleCodeKey(k);
   if (mode_ == Mode::Chat) return handleChatKey(k);
+  if (mode_ == Mode::Recap) { mode_ = Mode::Normal; recap_.clear(); return UiAction::None; }    // any key closes the summary
   if (mode_ == Mode::ConfirmReset) {
     if (k == Key::Enter) promptName(true); else mode_ = Mode::Normal;
     return UiAction::None;
@@ -152,6 +154,7 @@ UiAction Ui::handleKey(Key k) {
     case Key::M: settings.sound = !settings.sound; settingsDirty_ = true; break;
     case Key::Enter:
       if (tab == PgChat) { mode_ = Mode::Chat; chatBuf_.clear(); chatMsg_.clear(); }
+      else if (tab == PgLog) { chronView_ = !chronView_; logScroll_ = 0; }
       else if (tab == PgSettings) { auto rows = settingsRows(); if (setSel_ < static_cast<int>(rows.size())) activateSetting(rows[setSel_].action); }
       break;
     case Key::Up:
@@ -163,7 +166,7 @@ UiAction Ui::handleKey(Key k) {
     case Key::Down:
       if (tab == PgPeers) peerSel_ = std::min(std::max(0, static_cast<int>(e_.dip.peers.size()) - 1), peerSel_ + 1);
       else if (tab == PgChat) chatSel_ = std::max(0, chatSel_ - 1);
-      else if (tab == PgLog) logScroll_ = std::min(std::max(0, static_cast<int>(e_.log.events.size()) - 1), logScroll_ + 1);
+      else if (tab == PgLog) logScroll_ = std::min(std::max(0, static_cast<int>(chronView_ ? e_.chronicle.size() : e_.log.events.size()) - 1), logScroll_ + 1);
       else if (tab == PgSettings) setSel_ = std::min(static_cast<int>(settingsRows().size()) - 1, setSel_ + 1);
       break;
     default: break;
@@ -172,6 +175,8 @@ UiAction Ui::handleKey(Key k) {
 }
 
 void Ui::toast(EventKind kind, const std::string& text, uint32_t nowMs, uint32_t durationMs) {
+  if (kind == EventKind::Awe) { effect_ = kind; effectStartMs_ = nowMs; effectEndMs_ = nowMs + 4500; durationMs = std::max<uint32_t>(durationMs, 7000); }
+  if (kind == EventKind::RedDawn) { effect_ = kind; effectStartMs_ = nowMs; effectEndMs_ = nowMs + 20000; durationMs = std::max<uint32_t>(durationMs, 12000); }
   toasts_.push_back({kind, text, nowMs + durationMs});
   if (toasts_.size() > 4) toasts_.pop_front();
 }
@@ -190,6 +195,7 @@ void Ui::drawHeader(Canvas& c, const RadioInfo& r) {
     xr -= c.textWidth(b) + 6;
   }
   if (ecoOn_) { c.textRight(xr, 1, "ECO", col::good); xr -= c.textWidth("ECO") + 6; }
+  if (fastOn_) { c.textRight(xr, 1, "x4", col::gold); xr -= c.textWidth("x4") + 6; }
   uint16_t rc = (r.lora || r.ble) ? col::good : col::bad;
   c.textRight(xr, 1, r.status, rc);
 }
@@ -228,6 +234,12 @@ void Ui::drawTabs(Canvas& c, const RadioInfo&) {
   }
 }
 
+void Ui::sceneBlock(Canvas& c, int x, int y, int w, int h, uint32_t nowMs) {
+  if (e_.sealedEra.active) drawScript(c, x, y, w, h, e_.sealedEra.script, nowMs);
+  else if (e_.member) drawScript(c, x, y, w, h, collectiveScript(e_.form), nowMs);
+  else drawScene(c, x, y, w, h, e_.civ.eraIdx(), nowMs, e_.civ.id, e_.civ.pop());
+}
+
 void Ui::drawCiv(Canvas& c, uint32_t nowMs) {
   if (ecoOn_) nowMs &= ~1023u;                              // Eco: the village moves in slow one-second steps
   const Civilization& v = e_.civ;
@@ -241,16 +253,16 @@ void Ui::drawCiv(Canvas& c, uint32_t nowMs) {
   int yr = v.year();
   std::snprintf(b, sizeof b, yr < 0 ? "%d BC" : "%d AD", yr < 0 ? -yr : yr);
   const bool sealed = e_.sealedEra.active, collective = e_.member && !sealed;
-  const std::string eraLabel = sealed ? e_.sealedEra.name : collective ? "Part of the Singularity" : eraName(v.eraIdx());
+  const std::string eraLabel = sealed ? e_.sealedEra.name : collective ? (e_.form == 2 ? "Part of the Warmind" : e_.form == 3 ? "Omega Convergence" : "Part of the Singularity") : eraName(v.eraIdx());
   if (sealed) std::snprintf(b, sizeof b, "%s", e_.sealedEra.year.c_str());
-  else if (collective) std::snprintf(b, sizeof b, "Beyond Time");
+  else if (collective) std::snprintf(b, sizeof b, "%s", e_.form == 2 ? "Age of Wrath" : e_.form == 3 ? "Beyond Ends" : "Beyond Time");
   if (tight) c.text(6, y, eraLabel, sealed || collective ? col::gold : col::accent);
   else c.text(6, y - 1, eraLabel, sealed || collective ? col::gold : col::accent, Font::Big);
   c.textRight(c.w() - 6, y + (tight ? 0 : 3), b, col::dim);
   y += eraRow;
   // the living scene fills whatever height is left
   int sceneH = std::min(64, bottom - y - stats);
-  if (sceneH >= 30) { if (sealed) drawScript(c, 4, y, c.w() - 8, sceneH, e_.sealedEra.script, nowMs); else if (collective) drawScript(c, 4, y, c.w() - 8, sceneH, collectiveScript(), nowMs); else drawScene(c, 4, y, c.w() - 8, sceneH, v.eraIdx(), nowMs, v.id, v.pop()); c.frame(3, y - 1, c.w() - 6, sceneH + 2, col::line); y += sceneH + 3; }
+  if (sceneH >= 30) { sceneBlock(c, 4, y, c.w() - 8, sceneH, nowMs); c.frame(3, y - 1, c.w() - 6, sceneH + 2, col::line); y += sceneH + 3; }
   const int bx = 78;
   int known = v.techsKnown();
   std::snprintf(b, sizeof b, "Techs %d/%d", known, TECH_COUNT);
@@ -279,7 +291,7 @@ void Ui::drawCiv(Canvas& c, uint32_t nowMs) {
     }
     y += st * 2;
   }
-  std::string research = sealed ? (e_.sealedEra.lines.size() > 2 ? e_.sealedEra.lines[2] : std::string()) : collective ? std::string("You are one with the whole.") : v.targetTech >= 0 ? std::string("Researching ") + techDef(v.targetTech).name : "Choosing next goal...";
+  std::string research = sealed ? (e_.sealedEra.lines.size() > 2 ? e_.sealedEra.lines[2] : std::string()) : collective ? std::string(e_.form == 2 ? "You are one with the war." : e_.form == 3 ? "You are beyond all ends." : "You are one with the whole.") : v.targetTech >= 0 ? std::string("Researching ") + techDef(v.targetTech).name : "Choosing next goal...";
   c.text(6, y, Canvas::fit(research, c.w() - 12), col::gold);
 }
 
@@ -303,13 +315,19 @@ void Ui::drawPeers(Canvas& c, uint32_t nowS) {
     bool near = e_.dip.inRange(p, nowS);
     c.rect(4, y + 4, 5, 5, near ? col::good : col::dim);
     c.text(13, y, Canvas::fit(p.name, listW - 30), p.allied ? col::good : col::text);
+    uint8_t pf = entityFormOf(p.flags);
+    if (pf) c.textRight(listW - (p.allied ? 12 : 3), y, pf == 2 ? "W" : pf == 3 ? "O" : "S", pf == 2 ? col::bad : pf == 3 ? col::gold : col::accent);
     if (p.allied) c.textRight(listW - 3, y, "A", col::good);
   }
   c.rect(listW, 17, 1, c.h() - 32, col::line);
   const Peer& p = peers[sel];
   int x = listW + 8, y = 19;
   c.text(x, y, Canvas::fit(p.name, c.w() - x - 4), col::text); y += tight ? 12 : 15;
-  c.text(x, y, Canvas::fit(eraName(p.era), c.w() - x - 4), col::accent); y += tight ? 12 : 14;
+  {
+    uint8_t pf = entityFormOf(p.flags);
+    std::string era = pf == 2 ? "Warmind" : pf == 3 ? "Omega" : pf == 1 ? "Singularity" : eraName(p.era);
+    c.text(x, y, Canvas::fit(era, c.w() - x - 4), pf == 2 ? col::bad : pf == 3 ? col::gold : col::accent); y += tight ? 12 : 14;
+  }
   char b[64];
   const std::pair<const char*, std::string> rowsv[] = {
     {"Pop", fmtNum(p.pop)}, {"Attack", fmtNum(p.atk)}, {"Defense", fmtNum(p.def)},
@@ -330,6 +348,7 @@ void Ui::drawPeers(Canvas& c, uint32_t nowS) {
 }
 
 void Ui::drawLog(Canvas& c) {
+  if (chronView_) { drawChronicle(c); return; }
   const auto& ev = e_.log.events;
   if (ev.empty()) { c.text(10, 40, "Nothing has happened yet.", col::dim); return; }
   int y = 18;
@@ -347,6 +366,25 @@ void Ui::drawLog(Canvas& c) {
     y += 1;
   }
   if (logScroll_ > 0) c.textRight(c.w() - 4, 18, "^ newer", col::dim);
+  c.textRight(c.w() - 4, c.h() - 26, "Enter: Chronicle", col::dim);
+}
+
+void Ui::drawChronicle(Canvas& c) {
+  const auto& ch = e_.chronicle;
+  c.text(8, 17, "Chronicle", col::gold);
+  c.textRight(c.w() - 4, 17, "Enter: events", col::dim);
+  int y = 31;
+  const int bottom = c.h() - 16;
+  int idx = static_cast<int>(ch.size()) - 1 - logScroll_;
+  while (idx >= 0 && y < bottom - 8) {
+    const auto& e = ch[idx--];
+    char b[24]; std::snprintf(b, sizeof b, e.year < 0 ? "%d BC" : "%d AD", e.year < 0 ? -e.year : e.year);
+    c.rect(3, y + 3, 4, 7, col::gold);
+    c.text(11, y, b, col::dim);
+    auto lines = wrap(e.text, (c.w() - 20 - 66) / 6);
+    for (size_t i = 0; i < lines.size() && y < bottom - 8; i++) { c.text(11 + 66, y, lines[i], col::text); y += 12; }
+    if (lines.empty()) y += 12;
+  }
 }
 
 void Ui::drawToast(Canvas& c, uint32_t nowMs) {
@@ -414,6 +452,7 @@ void Ui::drawQuit(Canvas& c) {
 void Ui::render(Canvas& c, uint32_t nowMs, uint32_t nowS, const RadioInfo& radio) {
   nowS_ = nowS; nowMs_ = nowMs; radio_ = radio;
   ecoOn_ = settings.eco || (radio.battery >= 0 && radio.battery <= kEcoAutoBattery && !radio.charging);
+  fastOn_ = settings.fastCharge && radio.charging;
   c.clear();
   if (tab == PgChat) e_.chat.markRead();
   switch (tab) {
@@ -426,12 +465,129 @@ void Ui::render(Canvas& c, uint32_t nowMs, uint32_t nowS, const RadioInfo& radio
   }
   drawHeader(c, radio);
   drawTabs(c, radio);
+  if (nowS < e_.dip.dreadUntilS) drawComet(c, nowMs);
+  drawEffect(c, nowMs);
   drawToast(c, nowMs);
   if (mode_ == Mode::ConfirmReset) drawReset(c);
   if (mode_ == Mode::Name) drawName(c, nowMs);
   if (mode_ == Mode::Code) drawCode(c, nowMs);
   if (mode_ == Mode::Chat) drawChatBox(c, nowMs);
+  if (mode_ == Mode::Recap) drawRecap(c);
   if (confirmQuit_) drawQuit(c);
+}
+
+
+// ------------------------------------------------------------------ full-screen effects
+namespace {
+inline void tintPx(Canvas& c, int x, int y, uint16_t col, int a) { c.pixel(x, y, mix(c.get(x, y), col, std::max(0, std::min(255, a)))); }
+}
+
+// The Red Dawn comet: a red fireball with a long glowing tail crosses the screen every 24 s for as long as the Dread lasts.
+void Ui::drawComet(Canvas& c, uint32_t nowMs) {
+  const uint32_t cycle = 24000, flight = 7000;
+  uint32_t u = nowMs % cycle;
+  if (u >= flight) return;
+  float t = static_cast<float>(u) / flight;
+  const float W = static_cast<float>(c.w()), H = static_cast<float>(c.h());
+  auto pos = [&](float tt, float& x, float& y) { x = W * (1.08f - 1.2f * tt); y = 18 + (H - 52) * (0.1f + 0.75f * tt) - 10.f * std::sin(tt * 6.f); };
+  float hx, hy; pos(t, hx, hy);
+  for (int i = 130; i >= 1; i--) {                                // the tail: older positions, fainter and wider apart
+    float x, y; pos(std::max(0.f, t - i * 0.0032f), x, y);
+    int a = 200 - i * 3 / 2;
+    uint16_t cc = i < 34 ? rgb(255, 160, 70) : rgb(255, 50, 30);
+    tintPx(c, static_cast<int>(x), static_cast<int>(y), cc, a);
+    if (i < 70) { tintPx(c, static_cast<int>(x), static_cast<int>(y) + 1, cc, a / 2); tintPx(c, static_cast<int>(x) + 1, static_cast<int>(y), cc, a / 3); }
+  }
+  for (int r = 7; r >= 1; r--)                                   // the head: glow, flame, white-hot core
+    for (int dy = -r; dy <= r; dy++) for (int dx = -r; dx <= r; dx++)
+      if (dx * dx + dy * dy <= r * r) tintPx(c, static_cast<int>(hx) + dx, static_cast<int>(hy) + dy, r > 4 ? rgb(255, 40, 20) : r > 2 ? rgb(255, 150, 50) : rgb(255, 245, 210), r > 4 ? 40 : r > 2 ? 140 : 235);
+}
+
+// Awe: a golden-white flash with rings spreading out. Red Dawn: the whole screen turns blood red and throbs like a drum.
+void Ui::drawEffect(Canvas& c, uint32_t nowMs) {
+  if (effect_ != EventKind::Awe && effect_ != EventKind::RedDawn) return;
+  if (nowMs >= effectEndMs_ || nowMs < effectStartMs_) { effect_ = EventKind::Info; return; }
+  const uint32_t el = nowMs - effectStartMs_, total = effectEndMs_ - effectStartMs_;
+  const int W = c.w(), H = c.h();
+  if (effect_ == EventKind::Awe) {
+    float f = 1.f - static_cast<float>(el) / total;
+    int a = static_cast<int>(210 * f * f);
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) tintPx(c, x, y, rgb(255, 244, 205), a);
+    float ph = static_cast<float>(el) / total;
+    for (int k = 0; k < 3; k++) {                                // three rings spreading from the centre
+      float r = (ph * 1.6f - k * 0.18f) * W * 0.55f;
+      if (r < 2) continue;
+      for (int i = 0; i < 360; i += 2) { float ang = i * 0.0174533f; tintPx(c, W / 2 + static_cast<int>(std::cos(ang) * r), H / 2 + static_cast<int>(std::sin(ang) * r * 0.55f), rgb(255, 215, 110), static_cast<int>(200 * f)); }
+    }
+    return;
+  }
+  float fade = el < 1000 ? el / 1000.f : el > total - 4000 ? (total - el) / 4000.f : 1.f;
+  float beat = 0.5f + 0.5f * std::sin(static_cast<float>(el) * 6.2831853f / 1200.f);      // a drum beat every 1.2 s
+  beat = beat * beat;
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++) {
+      float dx = (x - W * 0.5f) / (W * 0.5f), dy = (y - H * 0.5f) / (H * 0.5f), edge = std::min(1.f, dx * dx * 0.6f + dy * dy * 0.6f);
+      int a = static_cast<int>((130 + 70 * beat + 80 * edge) * fade);
+      tintPx(c, x, y, rgb(225, 10, 10), a);
+    }
+  if (el < 7000 && (el / 350) % 4 != 3) {                         // the warning, flickering for the first seconds
+    const std::string t1 = "THE WARMIND";
+    const std::string t2 = "HAS FOUND YOU";
+    int y = H / 2 - 18;
+    c.text((W - c.textWidth(t1, Font::Big)) / 2 + 1, y + 1, t1, rgb(40, 0, 0), Font::Big);
+    c.text((W - c.textWidth(t1, Font::Big)) / 2, y, t1, rgb(255, 235, 200), Font::Big);
+    c.text((W - c.textWidth(t2, Font::Big)) / 2 + 1, y + 21, t2, rgb(40, 0, 0), Font::Big);
+    c.text((W - c.textWidth(t2, Font::Big)) / 2, y + 20, t2, rgb(255, 235, 200), Font::Big);
+  }
+}
+
+void Ui::drawRecap(Canvas& c) {
+  const int m = c.w() >= 300 ? 24 : 6, n = static_cast<int>(std::min<size_t>(recap_.size(), 8));
+  const int hgt = 46 + 13 * n, y0 = std::max(18, (c.h() - hgt) / 2), x = m + 12;
+  c.rect(m, y0, c.w() - 2 * m, hgt, col::panel);
+  c.frame(m, y0, c.w() - 2 * m, hgt, col::gold);
+  c.text(x, y0 + 5, "While you were away", col::gold, Font::Big);
+  for (int i = 0; i < n; i++) c.text(x, y0 + 26 + 13 * i, Canvas::fit(recap_[i], c.w() - 2 * m - 24), i == 0 ? col::dim : col::text);
+  c.text(x, y0 + 30 + 13 * n, "Press any key", col::warn);
+}
+
+// ------------------------------------------------------------------ share card
+void Ui::drawShareCard(Canvas& c, uint32_t nowMs) {
+  c.clear(col::bg);
+  const Civilization& v = e_.civ; const Stats& s = e_.stats;
+  const bool sealed = e_.sealedEra.active, collective = e_.member && !sealed;
+  std::string era = sealed ? e_.sealedEra.name : collective ? (e_.form == 2 ? "Part of the Warmind" : e_.form == 3 ? "Omega Convergence" : "Part of the Singularity") : eraName(v.eraIdx());
+  c.rect(0, 0, c.w(), 22, col::panel); c.hline(0, 22, c.w(), col::line);
+  c.text(8, 3, Canvas::fit(v.name, c.w() - 100, Font::Big), col::gold, Font::Big);
+  c.textRight(c.w() - 8, 6, Canvas::fit(era, 110), col::accent);
+  const int sceneH = 76;
+  sceneBlock(c, 4, 27, c.w() - 8, sceneH, nowMs);
+  c.frame(3, 26, c.w() - 6, sceneH + 2, col::line);
+  using Row = std::pair<std::string, std::string>;
+  const Row a[] = {{"Population", fmtNum(v.popf)}, {"Technologies", std::to_string(v.techsKnown()) + "/" + std::to_string(TECH_COUNT)}, {"Allies", std::to_string(e_.dip.allyCount())}, {"Civs met", std::to_string(s.civsMet)}};
+  const Row b[] = {{"Trades", std::to_string(s.trades)}, {"Raids won", std::to_string(s.raidsWon)}, {"Repelled", std::to_string(s.defended)}, {"Converted", std::to_string(s.converted)}};
+  int y = 27 + sceneH + 6;
+  for (int i = 0; i < 4; i++) {
+    c.text(8, y, a[i].first, col::dim); c.textRight(c.w() / 2 - 8, y, a[i].second, col::text);
+    c.text(c.w() / 2 + 8, y, b[i].first, col::dim); c.textRight(c.w() - 8, y, b[i].second, col::text);
+    y += 11;
+  }
+  c.textRight(c.w() - 6, c.h() - 10, std::string("Civ Zero ") + kAppVersion + "  -  CardputerZero", col::dim);
+}
+
+// ------------------------------------------------------------------ away recap
+std::vector<std::string> awayRecap(const AwaySnapshot& a, const AwaySnapshot& b, uint32_t elapsedS, uint32_t turns) {
+  std::vector<std::string> o;
+  if (elapsedS < 600 || turns == 0) return o;
+  o.push_back("Away " + Ui::fmtAgo(elapsedS) + ", " + std::to_string(turns) + " turns passed");
+  if (b.era > a.era) o.push_back(std::string("Your people reached the ") + eraName(b.era) + "!");
+  if (b.techs > a.techs) o.push_back("+" + std::to_string(b.techs - a.techs) + " technologies");
+  if (std::fabs(b.pop - a.pop) >= 1.f) o.push_back("Population " + Ui::fmtNum(a.pop) + " -> " + Ui::fmtNum(b.pop));
+  if (b.plundered > a.plundered) o.push_back("Raiders plundered you " + std::to_string(b.plundered - a.plundered) + "x");
+  if (b.defended > a.defended) o.push_back("You repelled " + std::to_string(b.defended - a.defended) + " raids");
+  if (b.alliances > a.alliances) o.push_back(std::to_string(b.alliances - a.alliances) + " new alliances");
+  if (o.size() == 1) return {};                                    // nothing worth interrupting for
+  return o;
 }
 
 }  // namespace cz

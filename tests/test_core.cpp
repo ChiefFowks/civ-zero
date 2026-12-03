@@ -681,7 +681,8 @@ void test_stats_count_and_save() {
   CHECK(c.stats.trades == 0 && c.stats.peakPop == 0 && c.stats.msgsSent == 0 && c.chat.isBlocked(1234));   // new numbers; block list stays
   // an old save without the statistics block still loads (stats start at zero)
   auto d = a.serialize();
-  size_t cut = d.size() - 4;                                     // strip crc, then strip the 'T' block
+  size_t hBlock = 1 + 4 + 1; for (auto& ce : a.chronicle) hBlock += 5 + ce.text.size();     // the 'H' history block comes last
+  size_t cut = d.size() - 4 - hBlock;                            // strip crc and the history block, then strip the 'T' block
   ByteWriter probe; a.stats.write(probe); ByteWriter cw; a.chat.write(cw);
   std::vector<uint8_t> old(d.begin(), d.begin() + (cut - 1 - probe.buf.size() - cw.buf.size()));
   uint32_t crc = crc32(old.data(), old.size()); for (int i = 0; i < 4; i++) old.push_back(static_cast<uint8_t>(crc >> (8 * i)));

@@ -53,6 +53,18 @@ std::vector<int16_t> makeTone(EventKind kind, int volume) {
     case EventKind::Message:
       note(o, 1174.7, 1174.7, 60, a, 1, 30); note(o, 1568, 1568, 90, a, 1);     // a short, soft two-note blip
       break;
+    case EventKind::Awe: {                                   // a grand rising chord that blooms, then shimmers
+      const double c1[] = {261.63, 392.0}, c2[] = {329.63, 493.88, 659.25}, c3[] = {392.0, 523.25, 783.99, 1046.5};
+      chord(o, c1, 2, 260, a); chord(o, c2, 3, 260, a); chord(o, c3, 4, 1100, a);
+      for (double f : {1568.0, 2093.0, 2637.0}) note(o, f, f, 70, a * 0.5f, 1, 20);
+      break;
+    }
+    case EventKind::RedDawn: {                               // slow war drums, then a low menacing brass chord
+      for (int i = 0; i < 6; i++) { note(o, 90, 40, 220, a, 2, 160); if (i % 2) note(o, 70, 35, 180, a, 2, 120); }
+      const double brass[] = {98.0, 146.83, 155.56};
+      chord(o, brass, 3, 1300, a);
+      break;
+    }
     default: break;
   }
   return o;

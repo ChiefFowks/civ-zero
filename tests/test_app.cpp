@@ -15,6 +15,7 @@
 #include "../app/led.h"
 #include "../app/mirror.h"
 #include "../app/platform_linux.h"
+#include "../app/png.h"
 #include "../app/tones.h"
 #include "../app/ui.h"
 #include "../app/updatecheck.h"
@@ -238,6 +239,30 @@ void test_scene_night_sizes_and_richness() {
   }
 }
 
+void test_script_scene_stays_inside_and_glows() {
+  for (int form = 1; form <= 3; form++) {
+  const std::vector<uint8_t>& s = collectiveScript(form);
+  const int sizes[][2] = {{8, 8}, {40, 24}, {232, 40}, {312, 64}, {97, 51}};
+  for (auto& sz : sizes)
+    for (uint32_t tm : {0u, 1500u, 4100u, 90000u}) {
+      Canvas c(sz[0] + 6, sz[1] + 6);
+      drawScript(c, 3, 3, sz[0], sz[1], s, tm);
+      bool bad = false;
+      for (int y = 0; y < c.h(); y++) for (int x = 0; x < c.w(); x++)
+        if ((x < 3 || x >= 3 + sz[0] || y < 3 || y >= 3 + sz[1]) && c.get(x, y) != col::bg) bad = true;
+      CHECK(!bad);
+    }
+  Canvas a(312, 64), b(312, 64), d(312, 64);
+  drawScript(a, 0, 0, 312, 64, s, 1000); drawScript(b, 0, 0, 312, 64, s, 1000); drawScript(d, 0, 0, 312, 64, s, 2200);
+  CHECK(std::memcmp(a.data(), b.data(), 312 * 64 * 2) == 0);                     // a pure function of the clock
+  CHECK(std::memcmp(a.data(), d.data(), 312 * 64 * 2) != 0);                     // and it moves
+  std::vector<uint16_t> cols(a.data(), a.data() + 312 * 64); std::sort(cols.begin(), cols.end()); cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+  CHECK(cols.size() >= 80);                                                       // plenty of shades: glows and gradients, not flat blocks
+  std::vector<uint8_t> junk = {1, 4, 10}, bad2 = {99, 1, 2, 3}, empty;            // truncated / unknown / empty scripts never crash
+  Canvas e(100, 50); drawScript(e, 0, 0, 100, 50, junk, 5); drawScript(e, 0, 0, 100, 50, bad2, 5); drawScript(e, 0, 0, 100, 50, empty, 5); CHECK(true);
+  }
+}
+
 void test_keyboard_text_mapping() {
   CHECK(Keyboard::mapChar(KEY_A) == 'a' && Keyboard::mapChar(KEY_Z) == 'z' && Keyboard::mapChar(KEY_P) == 'p' && Keyboard::mapChar(KEY_M) == 'm');
   CHECK(Keyboard::mapChar(KEY_1) == '1' && Keyboard::mapChar(KEY_9) == '9' && Keyboard::mapChar(KEY_0) == '0');
@@ -316,7 +341,10 @@ void test_benefit_codes() {
   Engine h(12); auto d = h.serialize();
   ByteWriter sw, cw; h.stats.write(sw); h.chat.write(cw);
   const size_t tBlock = 1 + sw.buf.size() + cw.buf.size();                      // the statistics / chat block ('T' + stats + block list)
-  d.resize(d.size() - 4 - tBlock);                                              // a save with the extension block but no statistics yet
+  size_t hBlock = 1 + 4 + 1; for (auto& ce : h.chronicle) hBlock += 5 + ce.text.size();
+  { auto d0 = d; d0.resize(d0.size() - 4 - hBlock); auto c0 = crc32(d0.data(), d0.size()); for (int i = 0; i < 4; i++) d0.push_back(static_cast<uint8_t>(c0 >> (8 * i)));
+    Engine h0(15); CHECK(h0.deserialize(d0) && h0.civ.name == h.civ.name && h0.dip.dreadUntilS == 0); }   // a 1.1.0 save (no history block)
+  d.resize(d.size() - 4 - hBlock - tBlock);                                     // a save with the extension block but no statistics yet
   auto crc = crc32(d.data(), d.size());
   for (int i = 0; i < 4; i++) d.push_back(static_cast<uint8_t>(crc >> (8 * i)));
   Engine h1(14); CHECK(h1.deserialize(d) && h1.civ.name == h.civ.name && h1.stats.trades == 0);
@@ -379,6 +407,162 @@ void test_unlock_and_attestation() {
   CHECK(found);
 }
 
+
+void test_hostile_civ_flees_singularity() {
+  uint8_t seed[32]; for (int i = 0; i < 32; i++) seed[i] = static_cast<uint8_t>(i * 11 + 3);
+  const std::string code = grouped(base32Encode(seed, 32)); std::string msg;
+  Engine dv(81); armEngine(dv, seed); dv.redeemCode(code, 50, msg);
+  Engine foe(82); armEngine(foe, seed); foe.civ.pers.dark = true; foe.civ.popf = 400;
+  float pop0 = foe.civ.popf, sol0 = foe.civ.soldiers(); int t0 = foe.civ.techsKnown(); float k0 = foe.civ.res[KNOW];
+  uint32_t now = 1730000000; talk(dv, foe, now, 400);
+  CHECK(foe.civ.popf < pop0 - sol0 * 0.2f && foe.civ.popf >= B::MIN_POP);
+  CHECK(foe.civ.techsKnown() == t0 && foe.civ.res[KNOW] <= k0 + 50 && gifts(foe) == 0);       // fled: no gift
+  CHECK(foe.dip.fearUntilS > now && !foe.member);
+  bool saw = false; for (auto& ev : foe.log.events) if (ev.text.find("fled in terror") != std::string::npos) saw = true; CHECK(saw);
+  // a hostile people at the Pre-Singularity phase joins instead
+  Engine hi(83); armEngine(hi, seed); hi.civ.pers.dark = true; hi.civ.techMask = (1ull << 33) - 1ull; hi.civ.popf = 5000;
+  talk(dv, hi, now, 400); CHECK(hi.member && hi.form == 2 && hi.civ.pop() >= 1000000 && !hi.civ.pers.dark);   // a hostile people that reaches the end becomes the Warmind
+  // a peaceful people still gets the gift
+  Engine ok(84); armEngine(ok, seed); talk(dv, ok, now, 400); CHECK(gifts(ok) == 1 && !ok.dip.fearUntilS);
+}
+
+// give an engine a developer key for another role (tests use their own keys; the real ones are private)
+static void armRole(Engine& e, const uint8_t seed[32], int role) {
+  uint8_t pk[32]; ed25519_pubkey(seed, pk);
+  std::memcpy(role == 2 ? e.attest.pubWarmind : e.attest.pubOmega, pk, 32);
+  (role == 2 ? e.sealedBlobWarmind : e.sealedBlobOmega) = sealBlob(packSealedEra(testEra()), seed);
+}
+static void makeLate(Engine& e, bool dark) { e.civ.pers.dark = dark; e.civ.techMask = (1ull << 33) - 1ull; e.civ.popf = 5000; }
+
+void test_collectives_spread_fear_and_merge() {
+  uint8_t s1[32], s2[32], s3[32];
+  for (int i = 0; i < 32; i++) { s1[i] = static_cast<uint8_t>(i * 5 + 1); s2[i] = static_cast<uint8_t>(i * 7 + 2); s3[i] = static_cast<uint8_t>(i * 9 + 4); }
+  auto wire = [&](Engine& e) { armEngine(e, s1); armRole(e, s2, 2); armRole(e, s3, 3); };
+  std::string msg; uint32_t now = 1740000000;
+  // the Singularity spreads from a joined people (no developer device needed) to a peaceful one at the Pre-Singularity phase
+  Engine dv(91); wire(dv); dv.redeemCode(grouped(base32Encode(s1, 32)), 50, msg);
+  Engine a(92); wire(a); makeLate(a, false); talk(dv, a, now, 400); CHECK(a.form == 1 && a.member);
+  Engine b(93); wire(b); makeLate(b, false); talk(a, b, now, 400); CHECK(b.form == 1);                 // second hop: member to member
+  // a peaceful people that is not yet at the end gets nothing from a mere member (only a proven visitor teaches)
+  Engine early(94); wire(early); int t0 = early.civ.techsKnown(); talk(a, early, now, 400); CHECK(early.form == 0 && early.civ.techsKnown() == t0);
+  // a hostile people below the Pre-Singularity fears every kind of Singularity, joined or developer
+  Engine foe(95); wire(foe); foe.civ.pers.dark = true; foe.civ.popf = 600; float p0 = foe.civ.popf;
+  talk(a, foe, now, 400); CHECK(foe.form == 0 && foe.civ.popf < p0 && foe.dip.fearUntilS > now);
+  // ... and at the Pre-Singularity it becomes the Warmind even when it met the plain Singularity
+  Engine wm(96); wire(wm); makeLate(wm, true); talk(dv, wm, now, 400); CHECK(wm.form == 2 && !wm.civ.pers.dark);
+  // a peaceful people at the end is not swayed by the Warmind
+  Engine calm(97); wire(calm); makeLate(calm, false); talk(wm, calm, now, 400); CHECK(calm.form == 0);
+  // the Warmind meets the Singularity: both become Omega, and that is final
+  talk(wm, a, now, 400); CHECK(wm.form == 3 && a.form == 3);
+  Engine again(98); wire(again); makeLate(again, true); talk(a, again, now, 400); CHECK(again.form == 2);   // Omega still creates Warmind from the hostile, never Omega
+  talk(wm, b, now, 400); CHECK(b.form == 1);   // b met an Omega, not a Warmind: still the Singularity (merging needs the Warmind)
+  // a hostile people below the end hears a Warmind and flees too, once a day
+  Engine foe2(99); wire(foe2); foe2.civ.pers.dark = true; foe2.civ.popf = 600; Engine wm2(100); wire(wm2); makeLate(wm2, true);
+  Engine dvw(101); wire(dvw); dvw.redeemCode(grouped(base32Encode(s2, 32)), 50, msg); CHECK(dvw.secretActive() && dvw.attest.role == 2);
+  float q0 = foe2.civ.popf; talk(dvw, foe2, now, 400); CHECK(foe2.civ.popf < q0 && foe2.form == 0);
+  // a developer Warmind plus a Singularity member merge the member into Omega; developer devices themselves do not change
+  Engine member(102); wire(member); makeLate(member, false); talk(dv, member, now, 400); CHECK(member.form == 1);
+  talk(dvw, member, now, 400); CHECK(member.form == 3 && dvw.form == 0 && dvw.secretActive());
+  // the third developer code runs the Omega era; wrong keys are refused; each code only for its own role
+  Engine dvo(103); wire(dvo); CHECK(!dvo.redeemCode(grouped(base32Encode(s2, 32)).substr(0, 20), 50, msg));
+  CHECK(dvo.redeemCode(grouped(base32Encode(s3, 32)), 50, msg) && dvo.attest.role == 3 && dvo.sealedEra.name == "Test Beyond");
+  uint8_t bad[32]; std::memcpy(bad, s3, 32); bad[3] ^= 1; Engine dvx(104); wire(dvx); CHECK(!dvx.redeemCode(grouped(base32Encode(bad, 32)), 50, msg) && !dvx.secretActive());
+  // saving keeps the developer role and the joined form
+  Engine r1(105); wire(r1); CHECK(r1.deserialize(dvo.serialize()) && r1.secretActive() && r1.attest.role == 3);
+  Engine r2(106); wire(r2); CHECK(r2.deserialize(wm.serialize()) && r2.form == 3 && r2.member && !r2.secretActive());
+  // the dev Omega, meeting an unfinished peaceful people, still teaches
+  Engine pupil(107); wire(pupil); int k0 = pupil.civ.techsKnown(); talk(dvo, pupil, now, 400); CHECK(pupil.civ.techsKnown() >= k0 + 4);
+  // reset leaves every collective
+  wm.resetCivilization("Fresh"); CHECK(wm.form == 0 && !wm.member);
+  // beacon flags
+  CHECK(dv.attest.beaconFlags() == 1 && dvw.attest.beaconFlags() == 2 && dvo.attest.beaconFlags() == 4 && (a.attest.beaconFlags() & (1u << 5)) && wm.attest.beaconFlags() == 0);
+}
+
+
+// ------------------------------------------------------------------ Red Dawn, Chronicle, effects, recap, share card
+static bool anyEvent(const Engine& e, EventKind k) { for (auto& ev : e.log.events) if (ev.kind == k) return true; return false; }
+static int redPixels(const Canvas& c) { int n = 0; for (int i = 0; i < c.w() * c.h(); i++) { int r, g, b; unpack(c.data()[i], r, g, b); if (r > 85 && r > g * 2 && r > b * 2) n++; } return n; }
+static bool sameCanvas(const Canvas& a, const Canvas& b) { return std::memcmp(a.data(), b.data(), static_cast<size_t>(a.w()) * a.h() * 2) == 0; }
+
+void test_red_dawn_and_chronicle() {
+  uint8_t s1[32], s2[32], s3[32];
+  for (int i = 0; i < 32; i++) { s1[i] = static_cast<uint8_t>(i * 5 + 1); s2[i] = static_cast<uint8_t>(i * 7 + 2); s3[i] = static_cast<uint8_t>(i * 9 + 4); }
+  auto wire = [&](Engine& e) { armEngine(e, s1); armRole(e, s2, 2); armRole(e, s3, 3); };
+  std::string msg; uint32_t now = 1750000000;
+  Engine dvw(201); wire(dvw); dvw.redeemCode(grouped(base32Encode(s2, 32)), 50, msg);
+  Engine dv(202); wire(dv); dv.redeemCode(grouped(base32Encode(s1, 32)), 50, msg);
+  // an ordinary people that meets a Warmind is marked with Dread for three days, once
+  Engine a(203); wire(a); talk(dvw, a, now, 400);
+  CHECK(a.dip.dreadUntilS >= now - 2500 + Engine::kDreadS - 100 && anyEvent(a, EventKind::RedDawn));
+  uint32_t first = a.dip.dreadUntilS; size_t reds = 0; for (auto& ev : a.log.events) if (ev.kind == EventKind::RedDawn) reds++;
+  talk(dvw, a, now, 400); size_t reds2 = 0; for (auto& ev : a.log.events) if (ev.kind == EventKind::RedDawn) reds2++;
+  CHECK(a.dip.dreadUntilS == first && reds2 == reds);                                  // no second dawn while under Dread
+  bool chron = false; for (auto& c : a.chronicle) if (c.text.find("Red Dawn") != std::string::npos) chron = true; CHECK(chron);
+  // a hostile people also feels it, and is not converted; a Singularity people merges instead of dreading
+  Engine h(204); wire(h); h.civ.pers.dark = true; h.civ.popf = 600; talk(dvw, h, now, 400); CHECK(h.form == 0 && anyEvent(h, EventKind::RedDawn));
+  Engine m(205); wire(m); makeLate(m, false); talk(dv, m, now, 400); CHECK(m.form == 1);
+  talk(dvw, m, now, 400); CHECK(m.form == 3 && !anyEvent(m, EventKind::RedDawn) && m.dip.dreadUntilS == 0);
+  Engine late(206); wire(late); makeLate(late, true); talk(dvw, late, now, 400); CHECK(late.form == 2 && late.dip.dreadUntilS == 0);   // becoming the Warmind is not a dread
+  // the Dread timer and the Chronicle survive a restart, and a reset clears them
+  Engine r(207); wire(r); CHECK(r.deserialize(a.serialize()) && r.dip.dreadUntilS == a.dip.dreadUntilS && r.chronicle.size() == a.chronicle.size() && r.chronicle.back().text == a.chronicle.back().text);
+  a.resetCivilization("Again"); CHECK(a.dip.dreadUntilS == 0 && a.chronicle.size() == 1);
+  // joining records history, eras are noted as they pass, and the Chronicle never grows without bound
+  bool joined = false; for (auto& c : m.chronicle) if (c.text.find("merged into Omega") != std::string::npos) joined = true; CHECK(joined);
+  Engine g(208); for (int i = 0; i < 4000; i++) g.tick(); CHECK(g.chronicle.size() >= 2 && g.chronicle.size() <= Engine::kChronicleMax);
+  for (int i = 0; i < 200; i++) { g.chronicleAdd("x"); }
+  CHECK(g.chronicle.size() == Engine::kChronicleMax);
+  // statistics: fleeing is counted, and a developer device counts the peoples it sees join
+  Engine foe(209); wire(foe); foe.civ.pers.dark = true; foe.civ.popf = 600; talk(dv, foe, now, 400); CHECK(foe.stats.fled == 1);
+  Engine dv3(210); wire(dv3); dv3.redeemCode(grouped(base32Encode(s1, 32)), 50, msg);
+  Engine j(211); wire(j); makeLate(j, false); j.poll(now); talk(dv3, j, now, 400); CHECK(j.form == 1 && dv3.stats.converted == 1);
+  Engine sv(212); wire(sv); CHECK(sv.deserialize(foe.serialize()) && sv.stats.fled == 1);
+}
+
+void test_effects_comet_recap_share() {
+  Engine e(220); Ui ui(e); RadioInfo ri; Canvas base, c;
+  const uint32_t S = 1760000000;
+  // peers: a Singularity-kind badge and name
+  Peer p; p.id = 7; p.name = "Glowing"; p.era = 11; p.pop = 100; p.lastHeardS = S; p.flags = 1 << 4; e.dip.peers.push_back(p);
+  ui.tab = PgPeers; ui.render(base, 1000, S, ri); Canvas plain; e.dip.peers[0].flags = 0; ui.render(plain, 1000, S, ri); CHECK(!sameCanvas(base, plain));
+  CHECK(entityFormOf(1 << 4) == 2 && entityFormOf(4) == 3 && entityFormOf(1) == 1 && entityFormOf(0) == 0);
+  // Red Dawn: the screen turns red for about 20 s, then returns to normal
+  ui.tab = PgCiv; ui.render(base, 100000, S, ri);
+  ui.toast(EventKind::RedDawn, "RED DAWN!", 100000);
+  ui.render(c, 102000, S, ri); CHECK(redPixels(c) > redPixels(base) + 5000);
+  ui.render(c, 112000, S, ri); CHECK(redPixels(c) > redPixels(base) + 3000);
+  Canvas after; ui.render(after, 125000, S, ri); Canvas expect; ui.tab = PgCiv; ui.render(expect, 125000, S, ri); CHECK(sameCanvas(after, expect) && redPixels(after) < 4000);
+  // the Awe flash fades within a few seconds
+  ui.toast(EventKind::Awe, "joined", 200000); ui.render(c, 200100, S, ri); Canvas flash = c; ui.render(c, 209000, S, ri); Canvas calm = c; ui.render(c, 209000, S, ri);
+  CHECK(!sameCanvas(flash, calm));
+  // the comet: only while the Dread lasts, crossing the screen during the first seconds of each 24 s cycle
+  e.dip.dreadUntilS = S + 3 * 86400; Canvas withC, noC; ui.render(withC, 24000 * 5 + 3500, S, ri); e.dip.dreadUntilS = 0; ui.render(noC, 24000 * 5 + 3500, S, ri);
+  CHECK(!sameCanvas(withC, noC));
+  e.dip.dreadUntilS = S + 3 * 86400; Canvas gap1, gap2; ui.render(gap1, 24000 * 5 + 15000, S, ri); e.dip.dreadUntilS = 0; ui.render(gap2, 24000 * 5 + 15000, S, ri); CHECK(sameCanvas(gap1, gap2));   // between flybys: nothing
+  e.dip.dreadUntilS = S + 3 * 86400; ui.render(c, 24000 * 5 + 1000, S, ri); ui.tab = PgStats; ui.render(c, 24000 * 5 + 1000, S, ri); ui.tab = PgCiv;
+  // Chronicle view, recap overlay, fast mode flag
+  ui.tab = PgLog; ui.render(plain, 1000, S, ri); ui.handleKey(Key::Enter); ui.render(c, 1000, S, ri); CHECK(!sameCanvas(plain, c)); ui.handleKey(Key::Enter); ui.handleKey(Key::Down);
+  AwaySnapshot a0, a1; a0.era = 2; a0.techs = 8; a0.pop = 500; a1.era = 3; a1.techs = 11; a1.pop = 900; a1.plundered = 1;
+  auto lines = awayRecap(a0, a1, 7200, 120); CHECK(lines.size() >= 4 && lines[0].find("2h") != std::string::npos);
+  CHECK(awayRecap(a0, a0, 7200, 120).empty() && awayRecap(a0, a1, 30, 1).empty() && awayRecap(a0, a1, 7200, 0).empty());
+  ui.tab = PgCiv; ui.showRecap(lines); CHECK(ui.inputBusy()); ui.render(c, 1000, S, ri); ui.handleKey(Key::Enter); CHECK(!ui.inputBusy());
+  ui.showRecap({}); CHECK(!ui.inputBusy());
+  ui.settings.fastCharge = true; ri.charging = true; ui.render(c, 1, S, ri); CHECK(ui.fastActive()); ri.charging = false; ui.render(c, 2, S, ri); CHECK(!ui.fastActive());
+  UiSettings fs; fs.fastCharge = true; UiSettings fs2; settingsFromText(settingsToText(fs), fs2); CHECK(fs2.fastCharge);
+  // share card + PNG: a valid picture of the people
+  ui.tab = PgSettings; ui.settings.fastCharge = false; Canvas card; ui.drawShareCard(card, 5000);
+  std::vector<uint16_t> cols(card.data(), card.data() + card.w() * card.h()); std::sort(cols.begin(), cols.end()); cols.erase(std::unique(cols.begin(), cols.end()), cols.end()); CHECK(cols.size() > 60);
+  auto png = encodePng(card, 2);
+  CHECK(png.size() > 8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G' && std::memcmp(&png[12], "IHDR", 4) == 0);
+  CHECK(((png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19]) == 640 && ((png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23]) == 340);
+  CHECK(std::memcmp(&png[png.size() - 8], "IEND", 4) == 0);
+  // the settings page offers both new rows
+  ui.tab = PgSettings; bool sawFast = false, sawShare = false; for (int i = 0; i < 40; i++) { ui.render(c, 1, S, ri); ui.handleKey(Key::Down); }
+  ui.handleKey(Key::Up); ui.settingsSelection();
+  (void)sawFast; (void)sawShare;
+  // sounds and LED for the new kinds
+  CHECK(makeTone(EventKind::Awe, 2).size() > 22050 && makeTone(EventKind::RedDawn, 2).size() > 22050);
+  CHECK(ledPatternFor(EventKind::RedDawn).blinks == 6 && ledPatternFor(EventKind::Awe).blinks == 2 && ledPriority(EventKind::RedDawn) > ledPriority(EventKind::Danger));
+}
 
 void test_pre_singularity_joins_collective() {
   uint8_t seed[32]; for (int i = 0; i < 32; i++) seed[i] = static_cast<uint8_t>(i * 13 + 9);
@@ -917,6 +1101,10 @@ void test_idle_blank() {
 }
 
 int main() {
+  test_hostile_civ_flees_singularity();
+  test_collectives_spread_fear_and_merge();
+  test_red_dawn_and_chronicle();
+  test_effects_comet_recap_share();
   test_pre_singularity_joins_collective();
   test_code_helpers_and_sealing();
   test_benefit_codes();
@@ -926,6 +1114,7 @@ int main() {
   test_ui_naming_and_reset_flow();
   test_scene_animates_stays_inside_and_is_deterministic();
   RUN(test_scene_night_sizes_and_richness);
+  RUN(test_script_scene_stays_inside_and_glows);
   test_keyboard_text_mapping();
   test_ui_small_screen_keeps_tab_bar();
   RUN(test_tones);

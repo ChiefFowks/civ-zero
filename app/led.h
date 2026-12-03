@@ -16,11 +16,15 @@ inline LedPattern ledPatternFor(EventKind k) {
     case EventKind::Alliance:  return {{0, 255, 80}, 3, 180, 150};      // alliance: three green blinks
     case EventKind::Discovery: return {{0, 120, 255}, 1, 700, 0};       // new civilization: one long blue glow
     case EventKind::Message:   return {{0, 220, 220}, 1, 150, 0};       // chat: one short cyan blink
+    case EventKind::Awe:       return {{255, 240, 200}, 2, 500, 250};   // joining the Singularity: two long golden-white glows
+    case EventKind::RedDawn:   return {{255, 0, 0}, 6, 300, 300};      // the Warmind: six slow red pulses
     default:                   return {};
   }
 }
 inline int ledPriority(EventKind k) {
   switch (k) {
+    case EventKind::RedDawn: return 7;
+    case EventKind::Awe: return 6;
     case EventKind::Danger: return 5;
     case EventKind::Milestone: return 4;
     case EventKind::Alliance: return 3;

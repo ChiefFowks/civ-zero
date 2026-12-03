@@ -17,15 +17,19 @@ struct Stats {
   uint32_t msgsSent = 0, msgsRecv = 0;
   uint32_t peakPop = 0;
   uint32_t lootTaken = 0, lootLost = 0;   // resources gained by our raids / lost to raids on us
+  uint32_t converted = 0;       // peoples we saw join a Singularity while we were next to them
+  uint32_t fled = 0;            // times our warriors fled in terror
 
   void write(ByteWriter& w) const {
-    w.u8(1);                                                   // stats block version
-    for (uint32_t v : {trades, raidsWon, raidsLost, defended, plundered, alliances, civsMet, meetings, msgsSent, msgsRecv, peakPop, lootTaken, lootLost}) w.u32(v);
+    w.u8(2);                                                   // stats block version (2 adds converted, fled)
+    for (uint32_t v : {trades, raidsWon, raidsLost, defended, plundered, alliances, civsMet, meetings, msgsSent, msgsRecv, peakPop, lootTaken, lootLost, converted, fled}) w.u32(v);
   }
   bool read(ByteReader& r) {
-    if (r.u8() != 1) return false;
+    uint8_t ver = r.u8();
+    if (ver != 1 && ver != 2) return false;
     uint32_t* f[] = {&trades, &raidsWon, &raidsLost, &defended, &plundered, &alliances, &civsMet, &meetings, &msgsSent, &msgsRecv, &peakPop, &lootTaken, &lootLost};
     for (uint32_t* p : f) *p = r.u32();
+    if (ver == 2) { converted = r.u32(); fled = r.u32(); }
     return r.ok();
   }
 };

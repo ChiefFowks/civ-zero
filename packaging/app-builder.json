@@ -1,6 +1,6 @@
 {
   "package_name": "civ-zero",
-  "version": "1.0.2",
+  "version": "1.1.1",
   "app_name": "Civ Zero",
   "bin_name": "civ-zero",
   "description": "An autonomous civilization that grows from the Stone Age and meets other CardputerZero and Cardputer-Adv devices over Bluetooth and LoRa",

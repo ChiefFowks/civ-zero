@@ -37,7 +37,9 @@ enum class EventKind : uint8_t {
   Discovery,  // new civilization found   -> alert
   Alliance,   // alliance formed / ally help -> alert
   Danger,     // raid, famine, turn to conquest -> alert
-  Message     // a chat message arrived -> soft alert (never stored in the event log)
+  Message,    // a chat message arrived -> soft alert (never stored in the event log)
+  Awe,        // a people joins or merges into a Singularity -> grand chord + golden flash
+  RedDawn     // a Warmind has found us -> war drums + blood-red screen
 };
 inline bool eventAlerts(EventKind k) { return k != EventKind::Info; }
 

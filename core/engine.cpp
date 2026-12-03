@@ -5,6 +5,8 @@
 #include "attest_key.h"
 #include "ed25519.h"
 #include "sealed_blob.h"
+#include "sealed_blob_warmind.h"
+#include "sealed_blob_omega.h"
 #include "update.h"
 
 namespace cz {
@@ -15,7 +17,12 @@ constexpr uint8_t kSaveVersion = 2;  // v2: 64-bit tech mask
 
 Engine::Engine(uint32_t seed) : rng(seed), civ(Civilization::create(rng)), dip(civ, rng, log), attest(rng, log) {
   std::memcpy(attest.pub, kAttestPub, 32);
+  std::memcpy(attest.pubWarmind, kAttestPubWarmind, 32);
+  std::memcpy(attest.pubOmega, kAttestPubOmega, 32);
   if (kSealedBlobLen > 0) sealedBlob.assign(kSealedBlob, kSealedBlob + kSealedBlobLen);
+  if (kSealedBlobWarmindLen > 0) sealedBlobWarmind.assign(kSealedBlobWarmind, kSealedBlobWarmind + kSealedBlobWarmindLen);
+  if (kSealedBlobOmegaLen > 0) sealedBlobOmega.assign(kSealedBlobOmega, kSealedBlobOmega + kSealedBlobOmegaLen);
+  chronicleAdd("A people awoke in the Stone Age");
   dip.att = &attest;
   dip.stats = &stats;
   dip.chat = &chat;
@@ -25,33 +32,111 @@ Engine::Engine(uint32_t seed) : rng(seed), civ(Civilization::create(rng)), dip(c
   chat.nameOf = [this](uint32_t id) { const Peer* p = dip.find(id); return p ? p->name : std::string(); };
   attest.send = [this](uint8_t type, uint32_t dst, const std::vector<uint8_t>& pl) { dip.sendRaw(type, dst, pl); };
   attest.selfId = [this]() { return civ.id; };
-  attest.onGift = [this](uint32_t, uint32_t) { applyGift(); };
-  attest.canReceive = [this]() { return !member && !sealedEra.active; };
+  attest.onGift = [this](uint32_t, uint8_t role, uint32_t nowS) { onEntity(role, true, nowS); };
+  attest.onMember = [this](uint32_t, uint8_t f, uint32_t nowS) { onEntity(f, false, nowS); };
+  attest.formBits = [this]() {
+    uint8_t b = form ? static_cast<uint8_t>(1u << (2 + form)) : 0;
+    if (mergedFrom_ && lastNowS_ < mergeUntilS_) b |= static_cast<uint8_t>(1u << (2 + mergedFrom_));   // keep announcing what we were, so the other half of the merge hears it
+    return b;
+  };
+  attest.canReceive = [this](uint8_t) { return form != 3 && !sealedEra.active; };
+}
+
+void Engine::chronicleAdd(const std::string& text) {
+  chronicle.push_back({civ.year(), text.substr(0, 60)});
+  while (chronicle.size() > kChronicleMax) chronicle.pop_front();
+}
+
+void Engine::redDawn(uint32_t nowS) {
+  if (nowS < dip.dreadUntilS) return;                 // already under Dread
+  dip.dreadUntilS = nowS + kDreadS;
+  log.emitf(EventKind::RedDawn, "RED DAWN! The Warmind has found you. A red comet burns across the sky.");
+  chronicleAdd("Red Dawn: the Warmind found us");
+}
+
+// Big moments that come from counters and eras rather than a single event.
+void Engine::watchMilestones() {
+  int e = civ.eraIdx();
+  if (lastEra_ >= 0 && e > lastEra_) chronicleAdd(std::string("Entered the ") + eraName(e));
+  lastEra_ = e;
+  if (stats.civsMet >= 1 && prev_.civsMet == 0) chronicleAdd("Met another people");
+  if (stats.alliances >= 1 && prev_.alliances == 0) chronicleAdd("Our first alliance");
+  if (stats.raidsWon >= 1 && prev_.raidsWon == 0) chronicleAdd("Our first raid succeeded");
+  if (stats.defended >= 1 && prev_.defended == 0) chronicleAdd("We repelled our first raid");
+  if (stats.plundered >= 1 && prev_.plundered == 0) chronicleAdd("Raiders plundered us for the first time");
+  prev_ = {stats.alliances, stats.raidsWon, stats.defended, stats.plundered, stats.civsMet};
+}
+
+void Engine::joinCollective(uint8_t f) {
+  form = f; member = true;
+  civ.techMask = (1ull << TECH_COUNT) - 1ull; civ.targetTech = -1; civ.atThreshold = true; civ.starving = false;
+  civ.popf = std::max(civ.popf, f == 3 ? 5.0e6f : 1.0e6f);
+  civ.pers = Personality{0.f, 0.f, false};
+  if (f == 1) { log.emitf(EventKind::Awe, "%s has become part of the Singularity!", civ.name.c_str()); chronicleAdd("Joined the Singularity"); }
+  else if (f == 2) { log.emitf(EventKind::Awe, "%s has become the Warmind!", civ.name.c_str()); chronicleAdd("Became the Warmind"); }
+  else { log.emitf(EventKind::Awe, "The Warmind and the Singularity are one. %s is Omega!", civ.name.c_str()); chronicleAdd("Warmind and Singularity merged into Omega"); }
+}
+
+// A warlike people that meets one of the Singularities runs in terror instead of fighting.
+void Engine::fleeInTerror(uint32_t nowS) {
+  if (lastFearS_ && nowS >= lastFearS_ && nowS - lastFearS_ < 24 * 3600) return;   // once a day at most
+  lastFearS_ = nowS ? nowS : 1;
+  stats.fled++;
+  float fallen = civ.soldiers() * 0.25f;          // a quarter of the warriors scatter and are lost
+  civ.popf = std::max(B::MIN_POP, civ.popf - fallen - civ.popf * 0.05f);
+  dip.fearUntilS = nowS + 12 * 3600;              // no raids for half a day
+  log.emitf(EventKind::Danger, "Your warriors fled in terror from the Singularity! -%d people", static_cast<int>(fallen + 0.5f));
 }
 
 // A proven visitor shares knowledge: a large one-off research bonus.
-void Engine::applyGift() {
-  if (civ.eraIdx() >= ERA_COUNT - 1) {            // already at the Pre-Singularity phase: nothing left to learn, they join
-    member = true;
-    civ.techMask = (1ull << TECH_COUNT) - 1ull; civ.targetTech = -1; civ.atThreshold = true; civ.starving = false;
-    civ.popf = std::max(civ.popf, 1.0e6f);
-    log.emitf(EventKind::Milestone, "%s has become part of the Singularity!", civ.name.c_str());
-    return;
-  }
+void Engine::shareKnowledge() {
   civ.giftTechs(rng, log, 4);
   civ.res[KNOW] += 800.f + civ.res[KNOW] * 0.5f;
   log.emitf(EventKind::Milestone, "A mysterious visitor shared great knowledge with your people!");
 }
 
+// Who becomes what when a Singularity-kind entity (1 Singularity, 2 Warmind, 3 Omega) is met:
+//  - the Warmind and the Singularity merge into Omega (the only way to become Omega, apart from the developer's code);
+//  - a people at the Pre-Singularity phase joins: warlike ones become the Warmind, peaceful ones the Singularity
+//    (a peaceful people is not swayed by the Warmind);
+//  - an earlier warlike people flees in terror of ANY of them; an earlier peaceful one is taught by a proven visitor.
+// Developer devices (secret era) are never changed, and Omega is final.
+void Engine::onEntity(uint8_t ef, bool verified, uint32_t nowS) {
+  if (ef < 1 || ef > 3 || sealedEra.active || form == 3) return;
+  const uint8_t before = form;
+  onEntityInner(ef, verified, nowS);
+  if (ef == 2 && before == 0 && form == 0) redDawn(nowS);       // any ordinary people that meets a Warmind (and is not converted by it)
+}
+
+void Engine::onEntityInner(uint8_t ef, bool verified, uint32_t nowS) {
+  if ((form == 1 && ef == 2) || (form == 2 && ef == 1)) { mergedFrom_ = form; mergeUntilS_ = nowS + 1800; joinCollective(3); return; }
+  if (form != 0) return;
+  if (civ.eraIdx() >= ERA_COUNT - 1) {
+    if (civ.pers.dark) joinCollective(2);
+    else if (ef != 2) joinCollective(1);
+    return;
+  }
+  if (civ.pers.dark) fleeInTerror(nowS);
+  else if (verified && ef != 2) shareKnowledge();
+}
+
 bool Engine::activateSecret(const uint8_t seed[32], bool fresh) {
-  if (!attest.enabled() || sealedBlob.empty()) return false;
   uint8_t pk[32]; ed25519_pubkey(seed, pk);
-  uint8_t diff = 0; for (int i = 0; i < 32; i++) diff |= pk[i] ^ attest.pub[i];
-  if (diff) return false;
+  int role = 0;
+  for (int r = 1; r <= 3 && !role; r++) {
+    if (!attest.enabled(r)) continue;
+    const uint8_t* want = attest.pubFor(r);
+    uint8_t diff = 0; for (int i = 0; i < 32; i++) diff |= pk[i] ^ want[i];
+    if (!diff) role = r;
+  }
+  if (!role) return false;
+  const std::vector<uint8_t>& blob = role == 2 ? sealedBlobWarmind : role == 3 ? sealedBlobOmega : sealedBlob;
+  if (blob.empty()) return false;
   std::vector<uint8_t> plain; SealedEra e;
-  if (!unsealBlob(sealedBlob.data(), sealedBlob.size(), seed, plain) || !parseSealedEra(plain, e)) return false;
+  if (!unsealBlob(blob.data(), blob.size(), seed, plain) || !parseSealedEra(plain, e)) return false;
+  if (sealedEra.active && attest.role != role) fresh = true;      // switching to another developer era
   sealedEra = e;
-  attest.signer = true; std::memcpy(attest.seed, seed, 32);
+  attest.signer = true; attest.role = static_cast<uint8_t>(role); std::memcpy(attest.seed, seed, 32);
   if (fresh) {                                    // first activation
     civ.techMask = (1ull << TECH_COUNT) - 1ull; civ.targetTech = -1; civ.atThreshold = true;
     civ.popf = 2.0e6f; civ.starving = false; civ.droughtLeft = 0; civ.pers = Personality{0.f, 0.f, false};
@@ -99,12 +184,14 @@ void Engine::resetCivilization(const std::string& name) {
   std::string n = cleanName(name);
   if (!n.empty()) civ.name = n;
   dip.reset();
-  sealedEra = SealedEra{}; attest.clearSecret(); member = false;   // used codes stay used
+  sealedEra = SealedEra{}; attest.clearSecret(); member = false; form = 0; lastFearS_ = 0; mergedFrom_ = 0; mergeUntilS_ = 0;   // used codes stay used
   stats = Stats{};                                // new civilization, new numbers (the block list stays)
   chat.clearMessages();
   log.events.clear();
   log.tick = 0;
   log.emitf(EventKind::Info, "A new people awaken in the Stone Age: %s", civ.name.c_str());
+  chronicle.clear(); dip.dreadUntilS = 0; lastEra_ = -1; prev_ = Prev{};
+  chronicleAdd("A new people awoke in the Stone Age");
   lastNowS_ = 0;
 }
 
@@ -122,10 +209,12 @@ void Engine::tick() {
     stats.peakPop = std::max(stats.peakPop, static_cast<uint32_t>(civ.pop()));
     civ.popf = std::min(civ.popf * 1.0002f + 5.f, 4.0e7f);
     for (int r = 0; r < RES_COUNT; r++) civ.res[r] = std::max(civ.res[r], 1.0e6f);
+    watchMilestones();
     return;
   }
   civ.step(rng, log, dip.allyCount(), dip.threatened(lastNowS_));
   stats.peakPop = std::max(stats.peakPop, static_cast<uint32_t>(civ.pop()));
+  watchMilestones();
 }
 
 void Engine::poll(uint32_t nowS) {
@@ -166,10 +255,13 @@ std::vector<uint8_t> Engine::serialize() const {
   w.u32(upd.version);
   w.u8('X');                                    // extension block (absent in older saves)
   w.u8(static_cast<uint8_t>(redeemed_.size())); for (uint64_t u : redeemed_) w.u64(u);
-  w.u8(attest.signer ? 1 : 0); if (attest.signer) for (int i = 0; i < 32; i++) w.u8(attest.seed[i]);
+  w.u8(attest.signer ? attest.role : 0); if (attest.signer) for (int i = 0; i < 32; i++) w.u8(attest.seed[i]);
   w.u8(static_cast<uint8_t>(attest.seen.size())); for (auto& s : attest.seen) { w.u32(s.id); w.u32(s.lastS); }
-  w.u8(member ? 1 : 0);
+  w.u8(form);                                   // 0 none, 1 Singularity, 2 Warmind, 3 Omega (old saves: 1 = member)
   w.u8('T'); stats.write(w); chat.write(w);       // statistics + chat block list (absent in older saves)
+  w.u8('H'); w.u32(dip.dreadUntilS);              // history: Dread timer + the Chronicle (absent in older saves)
+  w.u8(static_cast<uint8_t>(chronicle.size()));
+  for (const ChronEntry& c : chronicle) { w.u32(static_cast<uint32_t>(c.year)); w.u8(static_cast<uint8_t>(c.text.size())); for (char ch : c.text) w.u8(static_cast<uint8_t>(ch)); }
   w.u32(crc32(w.buf.data(), w.buf.size()));
   return w.buf;
 }
@@ -186,17 +278,27 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
   if (!newCiv.read(r) || !tmp.read(r)) return false;
   uint32_t packVersion = r.u32();
   if (!r.ok()) return false;
-  std::vector<uint64_t> newRedeemed; std::vector<Attestation::Seen> newSeen; bool hasSeed = false, wasMember = false; uint8_t seed[32] = {0};
-  Stats newStats; Chat newChat;
+  std::vector<uint64_t> newRedeemed; std::vector<Attestation::Seen> newSeen; bool hasSeed = false; uint8_t wasForm = 0; uint8_t seed[32] = {0};
+  Stats newStats; Chat newChat; uint32_t newDread = 0; std::deque<ChronEntry> newChron;
   if (r.remaining() > 0) {
     if (r.u8() != 'X') return false;
     for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) newRedeemed.push_back(r.u64());
-    hasSeed = r.u8() == 1; if (hasSeed) for (int i = 0; i < 32; i++) seed[i] = r.u8();
+    hasSeed = r.u8() != 0; if (hasSeed) for (int i = 0; i < 32; i++) seed[i] = r.u8();
     for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) { Attestation::Seen s; s.id = r.u32(); s.lastS = r.u32(); newSeen.push_back(s); }
-    wasMember = r.remaining() ? r.u8() == 1 : false;
+    wasForm = r.remaining() ? r.u8() : 0; if (wasForm > 3) wasForm = 0;
     if (!r.ok()) return false;
     if (r.remaining() > 0) {
       if (r.u8() != 'T' || !newStats.read(r) || !newChat.read(r)) return false;
+      if (r.remaining() > 0) {
+        if (r.u8() != 'H') return false;
+        newDread = r.u32();
+        for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) {
+          ChronEntry c; c.year = static_cast<int32_t>(r.u32());
+          for (size_t k = 0, m = r.u8(); k < m && r.ok(); k++) c.text += static_cast<char>(r.u8());
+          newChron.push_back(c);
+        }
+        if (!r.ok()) return false;
+      }
     }
   }
   rng = newRng; civ = newCiv;
@@ -205,8 +307,10 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
   dip.lastRaidedS = tmp.lastRaidedS; dip.nextId = tmp.nextId; dip.nextBeaconS = 0;
   dip.outbox.clear();
   upd.version = packVersion;
-  redeemed_ = newRedeemed; attest.seen = newSeen; member = wasMember;
+  redeemed_ = newRedeemed; attest.seen = newSeen; form = wasForm; member = wasForm != 0; lastFearS_ = 0; mergedFrom_ = 0;
   stats = newStats; chat.blocked = newChat.blocked; chat.clearMessages();
+  chronicle = newChron; dip.dreadUntilS = newDread;
+  lastEra_ = civ.eraIdx(); prev_ = {stats.alliances, stats.raidsWon, stats.defended, stats.plundered, stats.civsMet};
   sealedEra = SealedEra{}; attest.clearSecret();
   if (hasSeed) activateSecret(seed, false);       // restore
   std::memset(seed, 0, sizeof seed);

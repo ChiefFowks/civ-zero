@@ -2,6 +2,7 @@
 // meets other devices over LoRa (Cap LoRa-1262) and Bluetooth LE, trades, allies and defends.
 #include <signal.h>
 #include <unistd.h>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include "updatecheck.h"
 #include "version.h"
 #include "mirror.h"
+#include "png.h"
 #include "platform_linux.h"
 #include "ui.h"
 
@@ -108,7 +110,13 @@ int main(int argc, char** argv) {
   UpdateResult ur = eng.loadStoredUpdate(updatePath);
   (void)ur;
   uint32_t wall = wallSeconds(), lastRun = readLastRun(lastRunPath);
-  if (loaded && lastRun && wall > lastRun) eng.catchUp(wall - lastRun, cfg.secondsPerTick);
+  std::vector<std::string> recap;
+  if (loaded && lastRun && wall > lastRun) {
+    auto snap = [&]() { AwaySnapshot a; a.era = eng.civ.eraIdx(); a.techs = eng.civ.techsKnown(); a.pop = eng.civ.popf; a.plundered = eng.stats.plundered; a.defended = eng.stats.defended; a.alliances = eng.stats.alliances; return a; };
+    AwaySnapshot before = snap();
+    uint32_t turns = eng.catchUp(wall - lastRun, cfg.secondsPerTick);
+    recap = awayRecap(before, snap(), wall - lastRun, turns);
+  }
   if (!loaded) eng.log.emitf(EventKind::Info, "A new people awaken in the Stone Age: %s", eng.civ.name.c_str());
   alerts.q.clear();                                   // nothing from start-up should beep
   const bool firstRun = !loaded;
@@ -146,6 +154,7 @@ int main(int argc, char** argv) {
   LedOut led(cfg.ledDevice);
   LedPlayer ledPlayer;
   LedPlayer::State ledShown;
+  if (!recap.empty() && !firstRun) ui.showRecap(recap);
   if (firstRun && !args.noKeys && (kb.isOpen() || args.mirror || cfg.mirror)) ui.promptName(true, true);   // new game: choose a name
   UpdateCheck updater;
   ui.updatesSupported = cfg.updateUrl != "off" && validUpdateUrl(cfg.updateUrl);
@@ -165,9 +174,10 @@ int main(int argc, char** argv) {
   while (!quit && !g_stop) {
     uint32_t now = monotonicMs();
     wall = wallSeconds();
+    const uint32_t stepMs = (ui.settings.fastCharge && battery.charging) ? std::max<uint32_t>(1, tickMs / 4) : tickMs;   // x4 while charging, if switched on
     tickAcc += now - lastMs; lastMs = now;
-    for (int i = 0; tickAcc >= tickMs && i < 10; i++) { eng.tick(); tickAcc -= tickMs; }
-    if (tickAcc > 10 * tickMs) tickAcc = 0;
+    for (int i = 0; tickAcc >= stepMs && i < 10; i++) { eng.tick(); tickAcc -= stepMs; }
+    if (tickAcc > 10 * stepMs) tickAcc = 0;
 
     // radios <-> game
     mgr.service(now);
@@ -219,6 +229,15 @@ int main(int argc, char** argv) {
         ui.update.state = StoreUpdate::Failed; ui.update.error = updater.error();
         updater.abort();
       }
+    }
+    if (ui.takeShareRequest()) {                          // a picture of this civilization, saved where the player can fetch it
+      Canvas card; ui.drawShareCard(card, now);
+      std::string dir = dataDir + "/share"; std::string nm;
+      for (char ch : eng.civ.name) nm += std::isalnum(static_cast<unsigned char>(ch)) ? ch : '-';
+      std::string file = dir + "/" + (nm.empty() ? std::string("civ") : nm) + "-" + std::to_string(wall) + ".png";
+      bool ok = makeDirs(dir);
+      if (ok) { auto png = encodePng(card, 2); FILE* f = std::fopen(file.c_str(), "wb"); ok = f && std::fwrite(png.data(), 1, png.size(), f) == png.size(); if (f) std::fclose(f); }
+      ui.toast(ok ? EventKind::Info : EventKind::Danger, ok ? "Saved " + file : std::string("Could not save the share card"), now, 8000);
     }
     if (ui.takeSaveRequest()) { bool ok = eng.saveFile(savePath); writeLastRun(lastRunPath, wall); alerts.q.clear(); if (!ok) ui.notifySaved(false, now); }
     if (ui.takeSettingsChanged()) { std::ofstream sf(settingsPath, std::ios::trunc); if (sf) sf << settingsToText(ui.settings); }
