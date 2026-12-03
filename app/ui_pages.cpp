@@ -160,7 +160,8 @@ void Ui::drawStats(Canvas& c) {
       {"Repelled", std::to_string(s.defended)},
       {"Plundered", std::to_string(s.plundered)},
       {"Fled", std::to_string(s.fled) + "x"},
-      {"Chronicle", std::to_string(e_.chronicle.size()) + " entries"},
+      {"Wonders", std::to_string(wonderCount(e_.wonders)) + "/" + std::to_string(ERA_COUNT)},
+      {"Rivals", std::to_string(std::count_if(e_.dip.feuds.begin(), e_.dip.feuds.end(), [](const Diplomacy::Feud& f) { return f.raids >= Diplomacy::kFeudAt; }))},
   };
   c.text(6, 18, "Your people", col::accent);
   c.text(colW + 6, 18, "Dealings", col::accent);
@@ -228,6 +229,7 @@ std::vector<Ui::SettingRow> Ui::settingsRows() const {
   o.push_back({"Battery", r.battery < 0 ? std::string("not reported") : std::to_string(std::min(100, r.battery)) + "%" + (r.charging ? " charging" : ""),
                r.battery >= 0 && r.battery <= kEcoAutoBattery && !r.charging ? col::bad : col::text, AInfo});
   o.push_back({"Version", std::string("v") + kAppVersion + (update.state == StoreUpdate::Available ? "  (update: v" + update.latest + ")" : ""), col::text, AInfo});
+  o.push_back({"Discord", "discord.gg/FWJcjj6DQK", col::accent, AInfo});
   if (e_.upd.version) o.push_back({"Balance pack", "v" + std::to_string(e_.upd.version), col::text, AInfo});
   if (!r.note.empty()) o.push_back({"Note", r.note, col::warn, AInfo});
   return o;

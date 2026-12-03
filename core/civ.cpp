@@ -69,12 +69,12 @@ float Civilization::wisdom() const {
 }
 
 float Civilization::attack() const { return soldiers() * mul(3); }
-float Civilization::defense() const { return (soldiers() + popf * B::MILITIA) * mul(4); }
+float Civilization::defense() const { return (soldiers() + popf * B::MILITIA) * mul(4) * boostDef; }
 
 float Civilization::popCap() const {
   float c = B::START_CAP;
   for (int i = 0; i < TECH_COUNT; i++) if (hasTech(techMask, i)) c *= 1.f + techDef(i).cap / 100.f;
-  return c;
+  return c * boostCap;
 }
 
 float Civilization::storageCap() const { return 150.f + popf * 12.f * (1.f + 0.5f * eraIdx()); }
@@ -217,12 +217,12 @@ void Civilization::step(Rng& rng, EventLog& log, int allies, bool threatened) {
 
   // production
   const float pop = popf;
-  const float farmM = mul(0) * (droughtLeft ? 0.5f : 1.f), prodM = mul(1);
+  const float farmM = mul(0) * (droughtLeft ? 0.5f : 1.f) * boostOut, prodM = mul(1) * boostOut;
   res[FOOD]  += pop * job[J_FARM]  * B::FARM_RATE  * farmM;
   res[WOOD]  += pop * job[J_WOOD]  * B::WOOD_RATE  * prodM;
   res[STONE] += pop * job[J_STONE] * B::STONE_RATE * prodM;
   if (era >= 1) res[METAL] += pop * job[J_METAL] * B::METAL_RATE * prodM;
-  res[KNOW]  += pop * job[J_SCHOLAR] * B::SCI_RATE * mul(2) * (1.f + B::ALLY_SCI * std::min(allies, 3));
+  res[KNOW]  += pop * job[J_SCHOLAR] * B::SCI_RATE * mul(2) * boostSci * boostOut * (1.f + B::ALLY_SCI * std::min(allies, 3));
 
   // upkeep: a bigger, more advanced society needs more materials just to keep running
   const float upk = pop * (1.f + 0.5f * era);

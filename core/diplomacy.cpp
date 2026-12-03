@@ -125,6 +125,8 @@ void Diplomacy::onPacket(const uint8_t* d, size_t n, uint32_t nowS) {
     case PKT_TRADE_REJECT: onTradeAnswer(f, nowS, false); break;
     case PKT_RAID: onRaid(f, nowS); break;
     case PKT_RAID_RESULT: onRaidResult(f, nowS); break;
+    case PKT_HELP: onHelp(f, nowS); break;
+    case PKT_AID: onAid(f, nowS); break;
     case PKT_ALLY_PROPOSE: {
       Peer* p = findMut(f.src);
       if (p && !civ_.pers.dark && !p->allied && allyCount() < kMaxAllies && p->relation >= 30) {
@@ -294,8 +296,9 @@ void Diplomacy::planRaid(Peer& p, uint32_t nowS) {
   if (!civ_.pers.dark || p.allied || p.pendRaidId || nowS < fearUntilS) return;
   if (lastRaidSentS && since(nowS, lastRaidSentS) < t.raidCooldownS) return;
   if (civ_.soldiers() < 2.f || p.pop < 8) return;
-  if (p.def > civ_.attack() * 0.9f) return;  // only hit targets that look weaker
-  if (!rng_.chance(0.3f)) return;
+  const bool rival = isRival(p.id);
+  if (p.def > civ_.attack() * (rival ? 1.1f : 0.9f)) return;  // only hit targets that look weaker (rivals are hit harder)
+  if (!rng_.chance(rival ? 0.55f : 0.3f)) return;
   p.pendRaidId = nextId++; if (!nextId) nextId = 1;
   if (!p.pendRaidId) p.pendRaidId = 1;
   p.pendRaidS = nowS; lastRaidSentS = nowS;
@@ -335,7 +338,8 @@ void Diplomacy::onRaid(const Frame& f, uint32_t nowS) {
   shieldUntilS = nowS + t.raidShieldS;
   lastRaidedS = nowS;
 
-  float ratio = atk / (civ_.defense() * (nowS < dreadUntilS ? 1.5f : 1.f) + 1.f);   // under Dread our people stand firmer
+  addFeud(*p);
+  float ratio = atk / (civ_.defense() * (nowS < dreadUntilS ? 1.5f : 1.f) * (isRival(p->id) ? 1.15f : 1.f) + 1.f);   // under Dread our people stand firmer
   bool win = rng_.chance(std::pow(ratio, 3.f) / (1.f + std::pow(ratio, 3.f)));
   uint16_t loot[4] = {0, 0, 0, 0};
   uint16_t attackerLoss;
@@ -350,6 +354,7 @@ void Diplomacy::onRaid(const Frame& f, uint32_t nowS) {
     if (stats) { stats->plundered++; stats->lootLost += loot[0] + loot[1] + loot[2] + loot[3]; }
     log_.emitf(EventKind::Danger, "Raiders from %s plundered us! -%u food -%u wood -%u stone -%u metal",
                p->name.c_str(), loot[0], loot[1], loot[2], loot[3]);
+    sendHelp(p->id, nowS);
   } else {
     civ_.popf = std::max(B::MIN_POP, civ_.popf * 0.99f);
     attackerLoss = u16c(std::ceil(sol * 0.15f));
@@ -369,6 +374,7 @@ void Diplomacy::onRaidResult(const Frame& f, uint32_t) {
   if (!p || !r.ok() || !p->pendRaidId || p->pendRaidId != id) return;
   p->pendRaidId = 0;
   p->relation = -100;
+  addFeud(*p);
   civ_.popf = std::max(B::MIN_POP, civ_.popf - losses);
   if (status == 2) {
     for (int i = 0; i < 4; i++) civ_.res[i] += loot[i];
@@ -381,6 +387,66 @@ void Diplomacy::onRaidResult(const Frame& f, uint32_t) {
   } else {
     log_.emitf(EventKind::Info, "%s turned your raiders away", p->name.c_str());
   }
+}
+
+// ------------------------------------------------------------ feuds and aid
+void Diplomacy::addFeud(Peer& p) {
+  for (Feud& f : feuds) if (f.id == p.id) {
+    if (f.raids < 250) f.raids++;
+    if (f.raids == kFeudAt) {
+      log_.emitf(EventKind::Danger, "A bitter rivalry with %s begins!", p.name.c_str());
+      if (chronicle) chronicle("A bitter rivalry with " + p.name + " began");
+    }
+    return;
+  }
+  if (feuds.size() >= 16) feuds.erase(feuds.begin());
+  feuds.push_back({p.id, 1});
+}
+
+// An ally was plundered: tell the other allies in range, once in a while.
+void Diplomacy::sendHelp(uint32_t raiderId, uint32_t nowS) {
+  if (lastHelpSentS && since(nowS, lastHelpSentS) < 1800) return;
+  bool any = false;
+  for (Peer& a : peers) {
+    if (!a.allied || a.id == raiderId || !inRange(a, nowS)) continue;
+    ByteWriter w; w.u32(raiderId);
+    send(PKT_HELP, a.id, w.buf); any = true;
+  }
+  if (any) { lastHelpSentS = nowS ? nowS : 1; log_.emitf(EventKind::Info, "You called your allies for aid"); }
+}
+
+// An ally asks for help: we side against the raider and send a bounded gift of whatever we can spare.
+void Diplomacy::onHelp(const Frame& f, uint32_t nowS) {
+  Peer* a = findMut(f.src);
+  ByteReader r(f.payload.data(), f.payload.size());
+  uint32_t raiderId = r.u32();
+  if (!a || !a->allied || !r.ok() || raiderId == civ_.id) return;
+  if (Peer* raider = findMut(raiderId)) if (!raider->allied) raider->relation = std::min<int16_t>(raider->relation, -40);
+  if (a->lastAidToS && since(nowS, a->lastAidToS) < aidCooldownS) return;
+  uint16_t amt[4]; bool any = false; const float lim = 200.f * (1 + civ_.eraIdx());
+  for (int i = 0; i < 4; i++) {
+    float tg = civ_.target(i), surplus = tg > 0 ? civ_.res[i] - 1.5f * tg : 0.f;
+    amt[i] = surplus > 10.f ? u16c(std::floor(std::min(surplus * 0.3f, lim))) : 0;
+    civ_.res[i] -= amt[i]; if (amt[i]) any = true;
+  }
+  a->lastAidToS = nowS ? nowS : 1;
+  if (!any) { log_.emitf(EventKind::Info, "We stand with %s against its raiders", a->name.c_str()); return; }
+  ByteWriter w; for (int i = 0; i < 4; i++) w.u16(amt[i]);
+  send(PKT_AID, a->id, w.buf);
+  log_.emitf(EventKind::Alliance, "You sent aid to your ally %s", a->name.c_str());
+}
+
+void Diplomacy::onAid(const Frame& f, uint32_t nowS) {
+  Peer* a = findMut(f.src);
+  ByteReader r(f.payload.data(), f.payload.size());
+  uint16_t amt[4]; for (int i = 0; i < 4; i++) amt[i] = r.u16();
+  if (!a || !a->allied || !r.ok() || !lastRaidedS || since(nowS, lastRaidedS) > 3 * 3600) return;     // only after we were plundered
+  if (a->lastAidFromS && since(nowS, a->lastAidFromS) < aidCooldownS) return;
+  a->lastAidFromS = nowS ? nowS : 1;
+  const float lim = civ_.storageCap() * 0.25f;
+  for (int i = 0; i < 4; i++) civ_.res[i] += std::min<float>(amt[i], lim);
+  a->relation = relClamp(a->relation + 10);
+  log_.emitf(EventKind::Alliance, "Your ally %s sent aid! +%u food +%u wood +%u stone +%u metal", a->name.c_str(), amt[0], amt[1], amt[2], amt[3]);
 }
 
 // ------------------------------------------------------------ persistence

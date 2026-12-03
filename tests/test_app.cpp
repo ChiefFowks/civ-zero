@@ -342,9 +342,12 @@ void test_benefit_codes() {
   ByteWriter sw, cw; h.stats.write(sw); h.chat.write(cw);
   const size_t tBlock = 1 + sw.buf.size() + cw.buf.size();                      // the statistics / chat block ('T' + stats + block list)
   size_t hBlock = 1 + 4 + 1; for (auto& ce : h.chronicle) hBlock += 5 + ce.text.size();
-  { auto d0 = d; d0.resize(d0.size() - 4 - hBlock); auto c0 = crc32(d0.data(), d0.size()); for (int i = 0; i < 4; i++) d0.push_back(static_cast<uint8_t>(c0 >> (8 * i)));
+  size_t wBlock = 1 + 4 + 4 + 2 + 1 + 4 + 1 + 5 * h.dip.feuds.size();
+  { auto d1 = d; d1.resize(d1.size() - 4 - wBlock); auto c1 = crc32(d1.data(), d1.size()); for (int i = 0; i < 4; i++) d1.push_back(static_cast<uint8_t>(c1 >> (8 * i)));
+    Engine h9(16); CHECK(h9.deserialize(d1) && h9.civ.name == h.civ.name && h9.wonders == 0); }                       // a 1.1.1 save (no wonders block)
+  { auto d0 = d; d0.resize(d0.size() - 4 - wBlock - hBlock); auto c0 = crc32(d0.data(), d0.size()); for (int i = 0; i < 4; i++) d0.push_back(static_cast<uint8_t>(c0 >> (8 * i)));
     Engine h0(15); CHECK(h0.deserialize(d0) && h0.civ.name == h.civ.name && h0.dip.dreadUntilS == 0); }   // a 1.1.0 save (no history block)
-  d.resize(d.size() - 4 - hBlock - tBlock);                                     // a save with the extension block but no statistics yet
+  d.resize(d.size() - 4 - wBlock - hBlock - tBlock);                                     // a save with the extension block but no statistics yet
   auto crc = crc32(d.data(), d.size());
   for (int i = 0; i < 4; i++) d.push_back(static_cast<uint8_t>(crc >> (8 * i)));
   Engine h1(14); CHECK(h1.deserialize(d) && h1.civ.name == h.civ.name && h1.stats.trades == 0);
@@ -562,6 +565,31 @@ void test_effects_comet_recap_share() {
   // sounds and LED for the new kinds
   CHECK(makeTone(EventKind::Awe, 2).size() > 22050 && makeTone(EventKind::RedDawn, 2).size() > 22050);
   CHECK(ledPatternFor(EventKind::RedDawn).blinks == 6 && ledPatternFor(EventKind::Awe).blinks == 2 && ledPriority(EventKind::RedDawn) > ledPriority(EventKind::Danger));
+}
+
+
+void test_wonders_view_sky_events_and_rivals() {
+  Engine e(230); for (int i = 0; i < 9000; i++) e.tick();
+  Ui ui(e); RadioInfo ri; Canvas ev, ch, wo, c; const uint32_t S = 1770000000;
+  CHECK(wonderCount(e.wonders) >= 3);
+  ui.tab = PgLog; ui.render(ev, 1000, S, ri); ui.handleKey(Key::Enter); ui.render(ch, 1000, S, ri); ui.handleKey(Key::Enter); ui.render(wo, 1000, S, ri);
+  CHECK(!sameCanvas(ev, ch) && !sameCanvas(ch, wo) && !sameCanvas(ev, wo));
+  ui.handleKey(Key::Down); ui.handleKey(Key::Down); ui.render(c, 1000, S, ri); CHECK(!sameCanvas(c, wo));                 // the wonders list scrolls
+  ui.handleKey(Key::Enter); ui.render(c, 1000, S, ri); CHECK(sameCanvas(c, ev) || !sameCanvas(c, wo));                       // and Enter comes back round to events
+  // the scene shows one gold diamond per wonder
+  ui.tab = PgCiv; Canvas none, some; uint32_t was = e.wonders; e.wonders = 0; ui.render(none, 2000, S, ri); e.wonders = was; ui.render(some, 2000, S, ri); CHECK(!sameCanvas(none, some));
+  // each sky event changes the scene, only while it lasts, and only on the Civ page
+  for (int id = 1; id <= 4; id++) {
+    Canvas calm, show, after; e.fx.id = 0; ui.render(calm, 2500, S, ri);
+    e.fx.id = static_cast<uint8_t>(id); e.fx.untilS = S + 300; ui.render(show, 2500, S, ri); CHECK(!sameCanvas(calm, show));
+    e.fx.untilS = S - 1; ui.render(after, 2500, S, ri); CHECK(sameCanvas(calm, after));
+  }
+  e.fx.id = 0;
+  // rivals are marked in the neighbour list and detail
+  Peer p; p.id = 9; p.name = "Ironhold"; p.era = 3; p.pop = 500; p.lastHeardS = S; e.dip.peers.push_back(p);
+  ui.tab = PgPeers; Canvas before, marked; ui.render(before, 1000, S, ri); e.dip.feuds.push_back({9, 3}); ui.render(marked, 1000, S, ri); CHECK(!sameCanvas(before, marked));
+  // statistics show wonders and rivals
+  ui.tab = PgStats; Canvas st1, st2; ui.render(st1, 1000, S, ri); e.wonders = 0; e.dip.feuds.clear(); ui.render(st2, 1000, S, ri); CHECK(!sameCanvas(st1, st2));
 }
 
 void test_pre_singularity_joins_collective() {
@@ -1105,6 +1133,7 @@ int main() {
   test_collectives_spread_fear_and_merge();
   test_red_dawn_and_chronicle();
   test_effects_comet_recap_share();
+  test_wonders_view_sky_events_and_rivals();
   test_pre_singularity_joins_collective();
   test_code_helpers_and_sealing();
   test_benefit_codes();

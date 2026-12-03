@@ -18,6 +18,7 @@
 #include "seal.h"
 #include "stats.h"
 #include "update.h"
+#include "wonders.h"
 
 namespace cz {
 
@@ -48,6 +49,14 @@ class Engine {
   // Red Dawn: the Warmind has found us. Starts the 3-day Dread (comet, firmer defence, slower trade) unless already under it.
   void redDawn(uint32_t nowS);
   static constexpr uint32_t kDreadS = 3 * 86400;
+
+  // Wonders (one per era, built automatically), meeting milestones, and sky events shown for a few minutes.
+  uint32_t wonders = 0;            // bit e set = the wonder of era e is built
+  uint32_t milestones = 0;         // bit set = that milestone's reward was given
+  struct SkyFx { uint8_t id = 0; uint32_t untilS = 0; } fx;      // 1 meteor shower, 2 eclipse, 3 aurora, 4 comet
+  uint16_t goldenLeft = 0;         // turns of Golden Age left (output +25%)
+  static constexpr int kMilestoneCount = 16;
+  static const char* milestoneName(int i);
 
   bool redeemCode(const std::string& raw, uint32_t nowS, std::string& msg);
   const CodeBook* codeBook = &CodeBook::builtin();      // tests swap these
@@ -96,6 +105,9 @@ class Engine {
   int lastEra_ = -1;
   struct Prev { uint32_t alliances = 0, raidsWon = 0, defended = 0, plundered = 0, civsMet = 0; } prev_;
   void watchMilestones();
+  void maybeBuildWonder();
+  void randomEvent();
+  void claimMilestones(bool silent);
   uint32_t lastNowS_ = 0;
   uint32_t codeFails_ = 0, codeLockUntilS_ = 0;
   std::vector<uint64_t> redeemed_;                       // hashes of codes already used on this save

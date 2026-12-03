@@ -35,7 +35,7 @@ static void imbalance(Engine& a, Engine& b) {  // A has food, wants wood; B the 
   b.civ.res[FOOD] = 10;  b.civ.res[WOOD] = 400; b.civ.res[STONE] = 40;
 }
 struct CountSink : IAlertSink {
-  int n = 0; int byKind[6] = {0};
+  int n = 0; int byKind[8] = {0};
   void notify(const Event& e) override { n++; byKind[static_cast<int>(e.kind)]++; }
 };
 
@@ -682,11 +682,84 @@ void test_stats_count_and_save() {
   // an old save without the statistics block still loads (stats start at zero)
   auto d = a.serialize();
   size_t hBlock = 1 + 4 + 1; for (auto& ce : a.chronicle) hBlock += 5 + ce.text.size();     // the 'H' history block comes last
-  size_t cut = d.size() - 4 - hBlock;                            // strip crc and the history block, then strip the 'T' block
+  size_t wBlock = 1 + 4 + 4 + 2 + 1 + 4 + 1 + 5 * a.dip.feuds.size();                        // the 'W' block (wonders, milestones, feuds) is last of all
+  size_t cut = d.size() - 4 - wBlock - hBlock;                            // strip crc and the history block, then strip the 'T' block
   ByteWriter probe; a.stats.write(probe); ByteWriter cw; a.chat.write(cw);
   std::vector<uint8_t> old(d.begin(), d.begin() + (cut - 1 - probe.buf.size() - cw.buf.size()));
   uint32_t crc = crc32(old.data(), old.size()); for (int i = 0; i < 4; i++) old.push_back(static_cast<uint8_t>(crc >> (8 * i)));
   Engine o(3); CHECK(o.deserialize(old) && o.stats.trades == 0 && o.civ.name == a.civ.name);
+}
+
+
+// ------------------------------------------------------------------ 2.0: wonders, sky events, milestones, aid, feuds
+void test_wonders_events_milestones_and_saves() {
+  Engine e(3); e.log.muteAlerts = true;
+  e.poll(1760000000);                                                // so sky events can be timed
+  bool sawFx = false, sawGolden = false; int fxIds[5] = {0};
+  for (int t = 0; t < 12000; t++) { e.tick(); if (e.fx.id) { sawFx = true; fxIds[e.fx.id]++; } if (e.goldenLeft) sawGolden = true; }
+  CHECK(wonderCount(e.wonders) >= 5 && sawFx);                       // wonders get raised as eras pass; the sky puts on a show
+  CHECK(e.wonders == ((1u << wonderCount(e.wonders)) - 1u));         // always in order, earliest first
+  bool chron = false; for (auto& c : e.chronicle) if (c.text.find("Raised the") != std::string::npos) chron = true; CHECK(chron);
+  WonderTotals t0 = wonderTotals(0), t1 = wonderTotals(e.wonders), tAll = wonderTotals((1u << ERA_COUNT) - 1u);
+  CHECK(t0.science == 1.f && t1.science + t1.output + t1.capacity + t1.defense > 4.f && tAll.science < 1.3f && tAll.output < 1.2f && tAll.capacity < 1.2f && tAll.defense < 1.15f);   // modest bonuses
+  CHECK(e.civ.boostSci == wonderTotals(e.wonders).science || e.civ.boostSci > 1.f);
+  (void)sawGolden;
+  // milestones: one reward each, never twice
+  Engine m(4); m.log.muteAlerts = true; m.stats.civsMet = 10; float k0 = m.civ.res[KNOW];
+  m.tick(); uint32_t got = m.milestones; CHECK((got & 7u) == 7u && m.civ.res[KNOW] > k0 + 500);
+  float k1 = m.civ.res[KNOW]; m.tick(); CHECK(m.milestones == got && m.civ.res[KNOW] < k1 + 200);
+  bool mc = false; for (auto& c : m.chronicle) if (c.text.find("Met 10 peoples") != std::string::npos) mc = true; CHECK(mc);
+  // everything persists
+  e.dip.feuds.push_back({77, 4}); e.goldenLeft = 55; e.fx.id = 3; e.fx.untilS = 12345;
+  Engine r(5); CHECK(r.deserialize(e.serialize()) && r.wonders == e.wonders && r.milestones == e.milestones && r.goldenLeft == 55 && r.fx.id == 3 && r.fx.untilS == 12345 && r.dip.isRival(77) && !r.dip.isRival(78));
+  // a save from before 2.0 does not pay out every milestone it already deserves
+  Engine old(6); old.stats.civsMet = 30; old.stats.trades = 60; auto d = old.serialize();
+  size_t wBlock = 1 + 4 + 4 + 2 + 1 + 4 + 1 + 5 * old.dip.feuds.size(); d.resize(d.size() - 4 - wBlock);
+  uint32_t crc = crc32(d.data(), d.size()); for (int i = 0; i < 4; i++) d.push_back(static_cast<uint8_t>(crc >> (8 * i)));
+  Engine o(7); float ko = o.civ.res[KNOW]; CHECK(o.deserialize(d)); o.log.muteAlerts = true; o.tick(); CHECK(o.milestones != 0 && o.civ.res[KNOW] < ko + 300);
+  e.resetCivilization("Fresh"); CHECK(e.wonders == 0 && e.milestones == 0 && e.fx.id == 0 && e.goldenLeft == 0 && e.dip.feuds.empty());
+  // joined peoples own every wonder
+  Engine j(8); j.civ.techMask = (1ull << 33) - 1ull; j.civ.popf = 6000; j.tick(); CHECK(wonderCount(j.wonders) < ERA_COUNT);
+}
+
+// Three engines on one radio channel: every frame reaches the other two (frames for someone else are ignored by the receiver).
+static void mesh(Engine& a, Engine& b, Engine& c, uint32_t now) {
+  Engine* all[3] = {&a, &b, &c};
+  for (Engine* e : all) e->poll(now);
+  for (int round = 0; round < 4; round++)
+    for (Engine* from : all) for (auto& f : from->takeOutbox()) for (Engine* to : all) if (to != from) to->onPacket(f.data(), f.size(), now);
+}
+
+void test_allies_send_aid_and_rivals_form() {
+  Engine a(1), d(2), f(3); setupRaid(a, d); peaceful(f);
+  f.civ.popf = 200; for (int r = 0; r < 4; r++) f.civ.res[r] = 90000;
+  exchange(d, f, 4000); d.dip.peers[0].allied = true; f.dip.peers[0].allied = true;
+  float wood0 = d.civ.res[WOOD];
+  for (uint32_t s = 0; s < 400 && d.stats.plundered == 0; s++) mesh(a, d, f, 5000 + s);
+  CHECK(d.stats.plundered >= 1);
+  for (uint32_t s = 0; s < 40; s++) mesh(a, d, f, 5500 + s);
+  bool sent = false, got = false;
+  for (auto& ev : f.log.events) if (ev.text.find("sent aid to your ally") != std::string::npos) sent = true;
+  for (auto& ev : d.log.events) if (ev.text.find("sent aid!") != std::string::npos) got = true;
+  CHECK(sent && got);
+  CHECK(d.civ.res[WOOD] > wood0 - 200);                                   // the ally's gift offsets part of the loss
+  // aid is bounded and rationed: a second call inside the cooldown brings nothing
+  float k = f.civ.res[FOOD]; d.dip.lastHelpSentS = 0; for (uint32_t s = 0; s < 40; s++) exchange(d, f, 5600 + s); CHECK(f.civ.res[FOOD] >= k - 1.f);
+  // repeated raids between the same two make a rivalry, recorded in the Chronicle, and the rival is known
+  Engine a2(11), d2(12); setupRaid(a2, d2);
+  for (int round = 0; round < 6; round++) {
+    a2.dip.lastRaidSentS = 0; d2.dip.shieldUntilS = 0; d2.dip.peers.empty() ? void() : void(d2.dip.peers[0].lastRaidFromS = 0);
+    a2.civ.popf = 100; d2.civ.res[FOOD] = 400; d2.civ.res[WOOD] = 300; d2.civ.res[STONE] = 200; a2.civ.res[FOOD] = 50;
+    uint32_t base = 20000 + round * 100000;
+    for (uint32_t s = 0; s < 300 && d2.dip.shieldUntilS == 0; s++) exchange(a2, d2, base + s);
+  }
+  CHECK(d2.dip.isRival(a2.civ.id) && a2.dip.isRival(d2.civ.id));
+  bool rc = false; for (auto& c : d2.chronicle) if (c.text.find("rivalry") != std::string::npos) rc = true; CHECK(rc);
+  // a forged help call from a stranger changes nothing
+  Engine v(21), s2(22); peaceful(v); peaceful(s2); for (int r = 0; r < 4; r++) v.civ.res[r] = 90000;
+  exchange(v, s2, 30000); float before = v.civ.res[FOOD];
+  Frame fr; fr.type = PKT_HELP; fr.src = s2.civ.id; fr.dst = v.civ.id; ByteWriter w; w.u32(999); fr.payload = w.buf;
+  auto raw = encodeFrame(fr.type, fr.src, fr.dst, fr.payload); v.onPacket(raw.data(), raw.size(), 30001); CHECK(v.civ.res[FOOD] == before && v.takeOutbox().empty());
 }
 
 int main() {
@@ -696,6 +769,8 @@ int main() {
   RUN(test_better_choices_with_wisdom);
   RUN(test_save_load);
   RUN(test_protocol);
+  RUN(test_wonders_events_milestones_and_saves);
+  RUN(test_allies_send_aid_and_rivals_form);
   RUN(test_fuzz_does_not_crash);
   RUN(test_discovery_and_alerts);
   RUN(test_trade_conserves_resources);

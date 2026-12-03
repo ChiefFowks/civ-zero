@@ -23,7 +23,9 @@ enum PktType : uint8_t {
   PKT_BEACON = 1, PKT_TRADE_OFFER, PKT_TRADE_ACCEPT, PKT_TRADE_REJECT,
   PKT_RAID, PKT_RAID_RESULT, PKT_ALLY_PROPOSE, PKT_ALLY_ACCEPT, PKT_ALLY_BREAK,
   PKT_ATTEST_CHALLENGE, PKT_ATTEST_RESP,
-  PKT_CHAT                      // public text message (older builds ignore unknown types)
+  PKT_CHAT,                     // public text message (older builds ignore unknown types)
+  PKT_HELP,                     // an ally was plundered and asks for aid
+  PKT_AID                       // resources sent to an ally in need
 };
 
 struct Frame {

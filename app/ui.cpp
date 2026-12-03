@@ -154,7 +154,7 @@ UiAction Ui::handleKey(Key k) {
     case Key::M: settings.sound = !settings.sound; settingsDirty_ = true; break;
     case Key::Enter:
       if (tab == PgChat) { mode_ = Mode::Chat; chatBuf_.clear(); chatMsg_.clear(); }
-      else if (tab == PgLog) { chronView_ = !chronView_; logScroll_ = 0; }
+      else if (tab == PgLog) { logView_ = (logView_ + 1) % 3; logScroll_ = 0; }
       else if (tab == PgSettings) { auto rows = settingsRows(); if (setSel_ < static_cast<int>(rows.size())) activateSetting(rows[setSel_].action); }
       break;
     case Key::Up:
@@ -166,7 +166,7 @@ UiAction Ui::handleKey(Key k) {
     case Key::Down:
       if (tab == PgPeers) peerSel_ = std::min(std::max(0, static_cast<int>(e_.dip.peers.size()) - 1), peerSel_ + 1);
       else if (tab == PgChat) chatSel_ = std::max(0, chatSel_ - 1);
-      else if (tab == PgLog) logScroll_ = std::min(std::max(0, static_cast<int>(chronView_ ? e_.chronicle.size() : e_.log.events.size()) - 1), logScroll_ + 1);
+      else if (tab == PgLog) logScroll_ = std::min(std::max(0, static_cast<int>(logView_ == 1 ? e_.chronicle.size() : logView_ == 2 ? ERA_COUNT : e_.log.events.size()) - 1), logScroll_ + 1);
       else if (tab == PgSettings) setSel_ = std::min(static_cast<int>(settingsRows().size()) - 1, setSel_ + 1);
       break;
     default: break;
@@ -238,6 +238,13 @@ void Ui::sceneBlock(Canvas& c, int x, int y, int w, int h, uint32_t nowMs) {
   if (e_.sealedEra.active) drawScript(c, x, y, w, h, e_.sealedEra.script, nowMs);
   else if (e_.member) drawScript(c, x, y, w, h, collectiveScript(e_.form), nowMs);
   else drawScene(c, x, y, w, h, e_.civ.eraIdx(), nowMs, e_.civ.id, e_.civ.pop());
+  if (e_.fx.id && nowS_ < e_.fx.untilS) drawSkyFx(c, x, y, w, h, nowMs, e_.fx.id);
+  for (int i = 0, n = 0; i < ERA_COUNT; i++)                          // a gold diamond for each wonder raised
+    if (e_.wonders & (1u << i)) {
+      int px = x + 4 + n * 6, py = y + 4; n++;
+      c.pixel(px + 1, py, rgb(60, 40, 0)); c.pixel(px, py + 1, rgb(60, 40, 0)); c.pixel(px + 2, py + 1, rgb(60, 40, 0)); c.pixel(px + 1, py + 2, rgb(60, 40, 0));
+      c.pixel(px + 1, py + 1, col::gold);
+    }
 }
 
 void Ui::drawCiv(Canvas& c, uint32_t nowMs) {
@@ -316,6 +323,7 @@ void Ui::drawPeers(Canvas& c, uint32_t nowS) {
     c.rect(4, y + 4, 5, 5, near ? col::good : col::dim);
     c.text(13, y, Canvas::fit(p.name, listW - 30), p.allied ? col::good : col::text);
     uint8_t pf = entityFormOf(p.flags);
+    if (e_.dip.isRival(p.id)) c.textRight(listW - (p.allied ? 12 : 3) - (pf ? 9 : 0), y, "R", col::bad);
     if (pf) c.textRight(listW - (p.allied ? 12 : 3), y, pf == 2 ? "W" : pf == 3 ? "O" : "S", pf == 2 ? col::bad : pf == 3 ? col::gold : col::accent);
     if (p.allied) c.textRight(listW - 3, y, "A", col::good);
   }
@@ -338,17 +346,20 @@ void Ui::drawPeers(Canvas& c, uint32_t nowS) {
   std::snprintf(b, sizeof b, "Relation %+d", p.relation);
   c.text(x, y, b, p.relation > 20 ? col::good : p.relation < -20 ? col::bad : col::dim);
   if (tight) {
-    if (p.allied) c.textRight(c.w() - 6, y, "ALLY", col::good);
+    if (e_.dip.isRival(p.id)) c.textRight(c.w() - 6, y, "RIVAL", col::bad);
+    else if (p.allied) c.textRight(c.w() - 6, y, "ALLY", col::good);
     else if (p.relation < -50) c.textRight(c.w() - 6, y, "hostile", col::bad);
     return;
   }
   y += 13;
-  if (p.allied) c.text(x, y, "ALLIED", col::good);
+  if (e_.dip.isRival(p.id)) c.text(x, y, "RIVAL", col::bad);
+  else if (p.allied) c.text(x, y, "ALLIED", col::good);
   else if (p.relation < -50) c.text(x, y, "hostile", col::bad);
 }
 
 void Ui::drawLog(Canvas& c) {
-  if (chronView_) { drawChronicle(c); return; }
+  if (logView_ == 1) { drawChronicle(c); return; }
+  if (logView_ == 2) { drawWonders(c); return; }
   const auto& ev = e_.log.events;
   if (ev.empty()) { c.text(10, 40, "Nothing has happened yet.", col::dim); return; }
   int y = 18;
@@ -366,13 +377,13 @@ void Ui::drawLog(Canvas& c) {
     y += 1;
   }
   if (logScroll_ > 0) c.textRight(c.w() - 4, 18, "^ newer", col::dim);
-  c.textRight(c.w() - 4, c.h() - 26, "Enter: Chronicle", col::dim);
+  c.textRight(c.w() - 4, c.h() - 26, "Enter: more", col::dim);
 }
 
 void Ui::drawChronicle(Canvas& c) {
   const auto& ch = e_.chronicle;
   c.text(8, 17, "Chronicle", col::gold);
-  c.textRight(c.w() - 4, 17, "Enter: events", col::dim);
+  c.textRight(c.w() - 4, 17, "Enter: wonders", col::dim);
   int y = 31;
   const int bottom = c.h() - 16;
   int idx = static_cast<int>(ch.size()) - 1 - logScroll_;
@@ -538,6 +549,58 @@ void Ui::drawEffect(Canvas& c, uint32_t nowMs) {
     c.text((W - c.textWidth(t1, Font::Big)) / 2, y, t1, rgb(255, 235, 200), Font::Big);
     c.text((W - c.textWidth(t2, Font::Big)) / 2 + 1, y + 21, t2, rgb(40, 0, 0), Font::Big);
     c.text((W - c.textWidth(t2, Font::Big)) / 2, y + 20, t2, rgb(255, 235, 200), Font::Big);
+  }
+}
+
+void Ui::drawWonders(Canvas& c) {
+  c.text(8, 17, "Wonders " + std::to_string(wonderCount(e_.wonders)) + "/" + std::to_string(ERA_COUNT), col::gold);
+  c.textRight(c.w() - 4, 17, "Enter: events", col::dim);
+  const int top = 30, st = 12, bottom = c.h() - 16, vis = std::max(3, (bottom - top) / st);
+  int first = std::max(0, std::min(logScroll_, ERA_COUNT - vis));
+  int next = 0; while (next < ERA_COUNT && (e_.wonders & (1u << next))) next++;
+  for (int i = 0; i < vis && first + i < ERA_COUNT; i++) {
+    int e = first + i, y = top + i * st;
+    const WonderDef& w = wonderDef(e);
+    const bool built = e_.wonders & (1u << e);
+    char b[40]; std::snprintf(b, sizeof b, "+%d%% %s", w.percent, wonderBonusName(w.kind));
+    c.rect(4, y + 2, 5, 5, built ? col::gold : col::line);
+    c.text(14, y, Canvas::fit(w.name, c.w() * 40 / 100), built ? col::text : col::dim);
+    if (built) c.textRight(c.w() - 6, y, b, col::good);
+    else c.textRight(c.w() - 6, y, e == next && e <= e_.civ.eraIdx() ? "saving..." : eraName(e), col::dim);
+  }
+}
+
+// Sky events paint over the scene for a few minutes: meteors, an eclipse, an aurora, a pale comet.
+void Ui::drawSkyFx(Canvas& c, int x, int y, int w, int h, uint32_t nowMs, int id) {
+  const float t = nowMs / 1000.f;
+  if (id == 1) {
+    for (int i = 0; i < 9; i++) {
+      float ph = std::fmod(t * 0.28f + i * 0.139f, 1.f);
+      if (ph > 0.3f) continue;
+      float u = ph / 0.3f; uint32_t hh = static_cast<uint32_t>(i * 2654435761u + static_cast<uint32_t>(t * 0.28f + i * 0.139f) * 40503u);
+      float sx = x + (hh % w), sy = y + 2 + (hh >> 9) % std::max(1, h / 3);
+      for (int k = 0; k < 9; k++) {
+        float uu = u - k * 0.03f; if (uu < 0) break;
+        tintPx(c, static_cast<int>(sx - uu * 40), static_cast<int>(sy + uu * 26), k == 0 ? rgb(255, 250, 220) : rgb(255, 200, 120), 255 - k * 26);
+      }
+    }
+  } else if (id == 2) {
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) tintPx(c, x + i, y + j, rgb(0, 0, 10), 120);
+    int cx = x + w / 2, cy = y + h * 28 / 100;
+    for (int ang = 0; ang < 360; ang += 6) for (int r = 9; r < 15; r++) {
+      float a = (ang + t * 6) * 0.0174533f; tintPx(c, cx + static_cast<int>(std::cos(a) * r), cy + static_cast<int>(std::sin(a) * r), rgb(255, 230, 190), 150 - (r - 9) * 24);
+    }
+    for (int dy = -8; dy <= 8; dy++) for (int dx = -8; dx <= 8; dx++) if (dx * dx + dy * dy <= 64) c.pixel(cx + dx, cy + dy, rgb(2, 2, 6));
+  } else if (id == 3) {
+    for (int i = 0; i < w; i++) for (int k = 0; k < 3; k++) {
+      int yy = y + h * 12 / 100 + k * (h / 10) + static_cast<int>(std::sin(i * 0.05f + t * 0.5f + k * 1.7f) * h * 0.07f);
+      uint16_t cc = k == 0 ? rgb(80, 255, 170) : k == 1 ? rgb(60, 220, 230) : rgb(170, 110, 255);
+      for (int d = 0; d < 9; d++) tintPx(c, x + i, yy + d, cc, 70 - d * 7);
+    }
+  } else if (id == 4) {
+    float u = std::fmod(t / 24.f, 1.f); float hx = x + w * (1.05f - 1.1f * u), hy = y + h * (0.12f + 0.3f * u);
+    for (int k = 60; k >= 1; k--) tintPx(c, static_cast<int>(hx + k * 1.4f), static_cast<int>(hy - k * 0.45f), k < 20 ? rgb(230, 245, 255) : rgb(120, 190, 255), 200 - k * 3);
+    for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) if (dx * dx + dy * dy <= 5) tintPx(c, static_cast<int>(hx) + dx, static_cast<int>(hy) + dy, rgb(255, 255, 255), 230);
   }
 }
 

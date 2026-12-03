@@ -2,6 +2,7 @@
 // alliances, tech sharing, raids. Driven by poll(nowS) + onPacket(); outgoing
 // frames are queued in `outbox` for the radio driver to transmit.
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 #include "civ.h"
@@ -55,6 +56,7 @@ struct Peer {
   uint16_t pendRaidId = 0; uint32_t pendRaidS = 0;
   uint16_t lastOfferId = 0; bool lastOfferAccepted = false;
   uint32_t lastProposeS = 0, lastShareS = 0; bool pendAlly = false;
+  uint32_t lastAidToS = 0, lastAidFromS = 0;
 };
 
 class Diplomacy {
@@ -67,6 +69,16 @@ class Diplomacy {
   uint32_t dreadUntilS = 0;           // Red Dawn: raids on us are harder to win and trade slows until then
   uint32_t shieldUntilS = 0, fearUntilS = 0, lastRaidSentS = 0, lastRaidedS = 0, nextBeaconS = 0;
   uint16_t nextId = 1;
+
+  // Feuds: peoples that keep raiding each other become rivals (saved by the Engine). A rival is known well: its raids meet
+  // firmer defence, and a warlike people strikes at it harder.
+  struct Feud { uint32_t id; uint8_t raids; };
+  std::vector<Feud> feuds;
+  static constexpr int kFeudAt = 3;
+  bool isRival(uint32_t id) const { for (const Feud& f : feuds) if (f.id == id && f.raids >= kFeudAt) return true; return false; }
+  std::function<void(const std::string&)> chronicle;     // set by the Engine: records a great moment
+  uint32_t lastHelpSentS = 0;
+  uint32_t aidCooldownS = 6 * 3600;                      // between aid packages from or to the same ally
 
   Stats* stats = nullptr;             // lifetime counters (owned by the Engine)
   Chat* chat = nullptr;               // public messages (owned by the Engine)
@@ -101,6 +113,10 @@ class Diplomacy {
   void planTrade(Peer& p, uint32_t nowS);
   void planRaid(Peer& p, uint32_t nowS);
   void shareTech(Peer& p, uint32_t nowS);
+  void addFeud(Peer& p);
+  void sendHelp(uint32_t raiderId, uint32_t nowS);
+  void onHelp(const Frame& f, uint32_t nowS);
+  void onAid(const Frame& f, uint32_t nowS);
   void makeAlly(Peer& p);
 };
 

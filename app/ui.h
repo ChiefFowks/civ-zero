@@ -113,6 +113,8 @@ class Ui {
   void drawStats(Canvas& c);
   void drawSettings(Canvas& c);
   void drawChronicle(Canvas& c);
+  void drawWonders(Canvas& c);
+  void drawSkyFx(Canvas& c, int x, int y, int w, int h, uint32_t nowMs, int id);
   void drawComet(Canvas& c, uint32_t nowMs);
   void drawEffect(Canvas& c, uint32_t nowMs);
   void drawRecap(Canvas& c);
@@ -143,7 +145,8 @@ class Ui {
   uint32_t suggestN_ = 0;
   bool confirmQuit_ = false;
   int peerSel_ = 0, logScroll_ = 0;
-  bool ecoOn_ = false, updateReq_ = false, shareReq_ = false, fastOn_ = false, chronView_ = false;
+  bool ecoOn_ = false, updateReq_ = false, shareReq_ = false, fastOn_ = false;
+  int logView_ = 0;                                   // Log page: 0 events, 1 Chronicle, 2 Wonders
   std::vector<std::string> recap_;
   EventKind effect_ = EventKind::Info;                // Awe / RedDawn while a full-screen effect plays
   uint32_t effectStartMs_ = 0, effectEndMs_ = 0;

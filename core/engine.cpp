@@ -23,6 +23,7 @@ Engine::Engine(uint32_t seed) : rng(seed), civ(Civilization::create(rng)), dip(c
   if (kSealedBlobWarmindLen > 0) sealedBlobWarmind.assign(kSealedBlobWarmind, kSealedBlobWarmind + kSealedBlobWarmindLen);
   if (kSealedBlobOmegaLen > 0) sealedBlobOmega.assign(kSealedBlobOmega, kSealedBlobOmega + kSealedBlobOmegaLen);
   chronicleAdd("A people awoke in the Stone Age");
+  dip.chronicle = [this](const std::string& t) { chronicleAdd(t); };
   dip.att = &attest;
   dip.stats = &stats;
   dip.chat = &chat;
@@ -65,10 +66,11 @@ void Engine::watchMilestones() {
   if (stats.defended >= 1 && prev_.defended == 0) chronicleAdd("We repelled our first raid");
   if (stats.plundered >= 1 && prev_.plundered == 0) chronicleAdd("Raiders plundered us for the first time");
   prev_ = {stats.alliances, stats.raidsWon, stats.defended, stats.plundered, stats.civsMet};
+  claimMilestones(false);
 }
 
 void Engine::joinCollective(uint8_t f) {
-  form = f; member = true;
+  form = f; member = true; wonders = (1u << ERA_COUNT) - 1u;
   civ.techMask = (1ull << TECH_COUNT) - 1ull; civ.targetTech = -1; civ.atThreshold = true; civ.starving = false;
   civ.popf = std::max(civ.popf, f == 3 ? 5.0e6f : 1.0e6f);
   civ.pers = Personality{0.f, 0.f, false};
@@ -191,6 +193,7 @@ void Engine::resetCivilization(const std::string& name) {
   log.tick = 0;
   log.emitf(EventKind::Info, "A new people awaken in the Stone Age: %s", civ.name.c_str());
   chronicle.clear(); dip.dreadUntilS = 0; lastEra_ = -1; prev_ = Prev{};
+  wonders = 0; milestones = 0; fx = SkyFx{}; goldenLeft = 0; dip.feuds.clear();
   chronicleAdd("A new people awoke in the Stone Age");
   lastNowS_ = 0;
 }
@@ -204,8 +207,13 @@ bool Engine::rename(const std::string& name) {
 }
 
 void Engine::tick() {
+  const WonderTotals wt = wonderTotals(wonders);   // wonders and a Golden Age shape this turn's output
+  civ.boostSci = wt.science; civ.boostOut = wt.output * (goldenLeft ? 1.25f : 1.f); civ.boostCap = wt.capacity; civ.boostDef = wt.defense;
+  if (goldenLeft) goldenLeft--;
   if (sealedEra.active || member) {               // special mode: fixed rules
     civ.tick++; log.tick = civ.tick; civ.starving = false;
+    wonders = (1u << ERA_COUNT) - 1u;
+    if (rng.chance(1.f / 240.f)) randomEvent();
     stats.peakPop = std::max(stats.peakPop, static_cast<uint32_t>(civ.pop()));
     civ.popf = std::min(civ.popf * 1.0002f + 5.f, 4.0e7f);
     for (int r = 0; r < RES_COUNT; r++) civ.res[r] = std::max(civ.res[r], 1.0e6f);
@@ -214,7 +222,82 @@ void Engine::tick() {
   }
   civ.step(rng, log, dip.allyCount(), dip.threatened(lastNowS_));
   stats.peakPop = std::max(stats.peakPop, static_cast<uint32_t>(civ.pop()));
+  if (civ.tick % 10 == 0) maybeBuildWonder();
+  if (rng.chance(1.f / 240.f)) randomEvent();
   watchMilestones();
+}
+
+// The next wonder is raised once its era has been reached and enough stone, wood and metal has been saved.
+void Engine::maybeBuildWonder() {
+  int e = 0; while (e < ERA_COUNT && (wonders & (1u << e))) e++;
+  if (e >= ERA_COUNT || e > civ.eraIdx()) return;
+  const float cap = civ.storageCap(), needS = 0.10f * cap, needW = 0.10f * cap, needM = e >= 1 ? 0.08f * cap : 0.f;
+  if (civ.res[STONE] < needS || civ.res[WOOD] < needW || civ.res[METAL] < needM) return;
+  civ.res[STONE] -= 0.08f * cap; civ.res[WOOD] -= 0.07f * cap; if (e >= 1) civ.res[METAL] -= 0.05f * cap;
+  wonders |= 1u << e;
+  const WonderDef& w = wonderDef(e);
+  log.emitf(EventKind::Milestone, "Wonder complete: %s! +%d%% %s", w.name, w.percent, wonderBonusName(w.kind));
+  chronicleAdd(std::string("Raised the ") + w.name);
+}
+
+// Rare events: some bring fortune or loss, the sky ones also put a show on the Civ screen for a few minutes.
+void Engine::randomEvent() {
+  if (fx.id && lastNowS_ < fx.untilS) return;
+  const int roll = rng.irange(0, 9);
+  const bool visualOnly = sealedEra.active || member;
+  if (visualOnly && roll > 5) return;
+  const float cap = civ.storageCap(); const int e = civ.eraIdx();
+  auto show = [&](uint8_t id) { if (lastNowS_) { fx.id = id; fx.untilS = lastNowS_ + 300; } };
+  if (roll <= 1) {
+    show(1);
+    if (visualOnly) log.emit(EventKind::Info, "A meteor shower lights the sky");
+    else { civ.res[STONE] += 0.15f * cap; if (e >= 1) civ.res[METAL] += 0.12f * cap; log.emit(EventKind::Milestone, "A meteor shower! Stone and metal fall from the sky"); }
+  } else if (roll == 2) {
+    show(2);
+    if (visualOnly) log.emit(EventKind::Info, "The sun goes dark in a total eclipse");
+    else { int k = 80 * (1 + e); civ.res[KNOW] += static_cast<float>(k); log.emitf(EventKind::Milestone, "A total eclipse! Scholars gain %d knowledge", k); }
+  } else if (roll <= 4) {
+    show(3);
+    if (visualOnly) log.emit(EventKind::Info, "Lights dance across the sky");
+    else { civ.popf = std::max(civ.popf, std::min(civ.popf * 1.02f, civ.popCap())); log.emit(EventKind::Info, "The aurora lifts your people's spirits"); }
+  } else if (roll == 5) {
+    show(4);
+    if (visualOnly) log.emit(EventKind::Info, "A bright comet crosses the sky");
+    else { int k = 150 * (1 + e); civ.res[KNOW] += static_cast<float>(k); log.emitf(EventKind::Milestone, "A bright comet! Scholars gain %d knowledge", k); }
+  } else if (roll == 6) {
+    civ.res[WOOD] *= 0.88f; civ.res[STONE] *= 0.88f; civ.popf = std::max(B::MIN_POP, civ.popf * 0.98f);
+    log.emit(EventKind::Danger, "An earthquake! Stores are damaged and some are lost");
+  } else if (roll == 7) {
+    goldenLeft = 180; log.emit(EventKind::Milestone, "A Golden Age begins! Output rises for a while"); chronicleAdd("A Golden Age began");
+  } else {
+    for (int r = FOOD; r <= METAL; r++) civ.res[r] += 0.12f * cap;
+    log.emit(EventKind::Discovery, "Wandering merchants trade freely with your people");
+  }
+}
+
+// ---- meeting milestones: one reward each, the first time a counter reaches its mark
+namespace {
+struct MileDef { const char* text; int stat; uint32_t need; };
+// stat: 0 civs met, 1 trades, 2 alliances, 3 raids repelled, 4 raids won, 5 meetings, 6 peoples converted
+const MileDef kMiles[Engine::kMilestoneCount] = {
+    {"Met 3 peoples", 0, 3},        {"Met 5 peoples", 0, 5},       {"Met 10 peoples", 0, 10},    {"Met 25 peoples", 0, 25},
+    {"Met 50 peoples", 0, 50},      {"10 trades done", 1, 10},     {"50 trades done", 1, 50},    {"200 trades done", 1, 200},
+    {"3 alliances made", 2, 3},     {"10 alliances made", 2, 10},  {"5 raids repelled", 3, 5},   {"25 raids repelled", 3, 25},
+    {"5 raids won", 4, 5},          {"25 meetings", 5, 25},        {"100 meetings", 5, 100},     {"3 peoples converted", 6, 3}};
+}
+const char* Engine::milestoneName(int i) { return i >= 0 && i < kMilestoneCount ? kMiles[i].text : ""; }
+
+void Engine::claimMilestones(bool silent) {
+  const uint32_t have[7] = {stats.civsMet, stats.trades, stats.alliances, stats.defended, stats.raidsWon, stats.meetings, stats.converted};
+  for (int i = 0; i < kMilestoneCount; i++) {
+    if ((milestones & (1u << i)) || have[kMiles[i].stat] < kMiles[i].need) continue;
+    milestones |= 1u << i;
+    if (silent) continue;
+    int k = (200 + 60 * i) * (1 + civ.eraIdx());
+    if (!member && !sealedEra.active) { civ.res[KNOW] += static_cast<float>(k); log.emitf(EventKind::Milestone, "Milestone: %s! +%d knowledge", kMiles[i].text, k); }
+    else log.emitf(EventKind::Milestone, "Milestone: %s!", kMiles[i].text);
+    chronicleAdd(std::string("Milestone: ") + kMiles[i].text);
+  }
 }
 
 void Engine::poll(uint32_t nowS) {
@@ -262,6 +345,8 @@ std::vector<uint8_t> Engine::serialize() const {
   w.u8('H'); w.u32(dip.dreadUntilS);              // history: Dread timer + the Chronicle (absent in older saves)
   w.u8(static_cast<uint8_t>(chronicle.size()));
   for (const ChronEntry& c : chronicle) { w.u32(static_cast<uint32_t>(c.year)); w.u8(static_cast<uint8_t>(c.text.size())); for (char ch : c.text) w.u8(static_cast<uint8_t>(ch)); }
+  w.u8('W'); w.u32(wonders); w.u32(milestones); w.u16(goldenLeft); w.u8(fx.id); w.u32(fx.untilS);     // wonders, milestones, sky event, feuds (absent in older saves)
+  w.u8(static_cast<uint8_t>(dip.feuds.size())); for (const auto& f : dip.feuds) { w.u32(f.id); w.u8(f.raids); }
   w.u32(crc32(w.buf.data(), w.buf.size()));
   return w.buf;
 }
@@ -280,6 +365,7 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
   if (!r.ok()) return false;
   std::vector<uint64_t> newRedeemed; std::vector<Attestation::Seen> newSeen; bool hasSeed = false; uint8_t wasForm = 0; uint8_t seed[32] = {0};
   Stats newStats; Chat newChat; uint32_t newDread = 0; std::deque<ChronEntry> newChron;
+  uint32_t newWonders = 0, newMiles = 0; uint16_t newGolden = 0; SkyFx newFx; std::vector<Diplomacy::Feud> newFeuds; bool hasW = false;
   if (r.remaining() > 0) {
     if (r.u8() != 'X') return false;
     for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) newRedeemed.push_back(r.u64());
@@ -298,6 +384,12 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
           newChron.push_back(c);
         }
         if (!r.ok()) return false;
+        if (r.remaining() > 0) {
+          if (r.u8() != 'W') return false;
+          newWonders = r.u32(); newMiles = r.u32(); newGolden = r.u16(); newFx.id = r.u8(); newFx.untilS = r.u32(); hasW = true;
+          for (size_t i = 0, n = r.u8(); i < n && r.ok(); i++) { Diplomacy::Feud f; f.id = r.u32(); f.raids = r.u8(); newFeuds.push_back(f); }
+          if (!r.ok()) return false;
+        }
       }
     }
   }
@@ -310,7 +402,10 @@ bool Engine::deserialize(const std::vector<uint8_t>& data) {
   redeemed_ = newRedeemed; attest.seen = newSeen; form = wasForm; member = wasForm != 0; lastFearS_ = 0; mergedFrom_ = 0;
   stats = newStats; chat.blocked = newChat.blocked; chat.clearMessages();
   chronicle = newChron; dip.dreadUntilS = newDread;
+  wonders = newWonders; milestones = newMiles; goldenLeft = newGolden; fx = newFx; dip.feuds = newFeuds;
+  if (form) wonders = (1u << ERA_COUNT) - 1u;
   lastEra_ = civ.eraIdx(); prev_ = {stats.alliances, stats.raidsWon, stats.defended, stats.plundered, stats.civsMet};
+  if (!hasW) claimMilestones(true);          // an older save: do not hand out every past reward at once
   sealedEra = SealedEra{}; attest.clearSecret();
   if (hasSeed) activateSecret(seed, false);       // restore
   std::memset(seed, 0, sizeof seed);

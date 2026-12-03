@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.0
+- Wonders: each era has one great work, raised by your people on their own once the era is reached and enough stone, wood and metal is saved. Each gives a small permanent bonus (research, output, room to grow or defense). A gold diamond in the scene marks each one; see the full list in the Log page (press Enter to cycle events, Chronicle, Wonders).
+- Sky events: now and then a meteor shower, a total eclipse, an aurora or a comet crosses the Civ screen for a few minutes, and most bring a reward. Also new: earthquakes, Golden Ages (25% more output for a while) and wandering merchants.
+- Meeting milestones: the first time you meet 3, 5, 10, 25 and 50 peoples, finish 10, 50 and 200 trades, make 3 and 10 alliances, repel 5 and 25 raids, and more, your people earn a knowledge reward and a Chronicle entry.
+- Rescue: when a raider plunders you, your allies in range are called. They side against the raider and send what they can spare.
+- Rivalry: peoples that raid each other three times become rivals, marked R in the Neighbors list. You defend better against a rival, and warlike peoples strike rivals harder.
+- Stats now show Wonders and Rivals.
+- Older saves keep working, and do not pay out milestones you had already reached.
+- The store page and Settings now carry the Discord invite (discord.gg/FWJcjj6DQK) for community and exclusive in-game codes.
+
 ## 1.1.1
 - Red Dawn: any people that meets a Warmind sees the screen turn blood red for 20 seconds to the sound of war drums, then lives under Dread for three days. During Dread a red comet crosses the screen every 24 seconds, raids are harder to win against you, and trade is slower.
 - A golden flash and a grand chord mark the moment a people joins the Singularity or the Warmind, or the two merge into Omega.

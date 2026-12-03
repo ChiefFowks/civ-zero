@@ -35,6 +35,8 @@ class Civilization {
   uint16_t rebirths = 0;
   uint32_t lastRebirthTick = 0;
   bool atThreshold = false;
+  // transient multipliers set by the Engine every turn (wonders, golden age); not saved
+  float boostOut = 1.f, boostSci = 1.f, boostCap = 1.f, boostDef = 1.f;
 
   // ---- creation ----
   static Civilization create(Rng& rng);

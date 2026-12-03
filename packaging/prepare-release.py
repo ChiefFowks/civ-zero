@@ -36,6 +36,11 @@ if marker not in store.get("description", ""):
         "tune sound, LED and Eco mode in Settings, keep an eye on the battery, and check the store for updates "
         "(it only downloads the public package list; nothing about you is sent).")
 
+invite = "https://discord.gg/FWJcjj6DQK"
+if invite not in store.get("description", ""):
+    store["description"] = store["description"].rstrip() + (
+        " Join the Civ Zero community on Discord for tips, neighbour meetups and exclusive in-game codes: " + invite)
+
 perms = store.setdefault("permissions", {})
 perms["network"] = True
 
